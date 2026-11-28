@@ -199,7 +199,7 @@ export const api = {
   /** Prices of these items, in this order; the ones in `recheck` are asked about again even when checked lately,
    *  and the buy orders of the ones in `first` (the ticked ones) are read before any other's. */
   prices: (steamId: string, hashNames: string[], recheck: string[] = [], first: string[] = []) =>
-    call<{ currency: number; wallet: Wallet; items: PriceInfo[] }>("market_prices", { steamId, hashNames, recheck, first }),
+    call<{ currency: number; wallet: Wallet; walletKnown: boolean; items: PriceInfo[] }>("market_prices", { steamId, hashNames, recheck, first }),
   sell: (steamId: string, items: { marketHashName: string; assetIds: string[]; buyerCents: number }[]) =>
     call<SellOutcome[]>("market_sell", { steamId, items }),
   listings: (steamId: string) => call<Listing[]>("market_listings", { steamId }),

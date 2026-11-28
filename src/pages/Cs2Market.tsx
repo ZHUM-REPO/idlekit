@@ -10,7 +10,6 @@ import {
   CLASSES,
   EMPTY_FORM,
   QUICK_TYPES,
-  RESULTS_PER_PAGE,
   SORTS,
   dependentFacets,
   orderedTags,
@@ -76,10 +75,11 @@ export function Cs2MarketPage() {
               ]}
             />
           </div>
-          {tab === "browse" && <Browse account={account} />}
-          {tab === "inventory" && <SellTab account={account} />}
-          {tab === "orders" && <OrdersTab account={account} />}
-          {tab === "trades" && <TradesTab account={account} />}
+          {/* Each account starts from its own: what was ticked, typed or open for one isn't for the next. */}
+          {tab === "browse" && <Browse key={account.steamId} account={account} />}
+          {tab === "inventory" && <SellTab key={account.steamId} account={account} />}
+          {tab === "orders" && <OrdersTab key={account.steamId} account={account} />}
+          {tab === "trades" && <TradesTab key={account.steamId} account={account} />}
         </>
       )}
     </div>
@@ -91,8 +91,10 @@ interface Found {
   /** The question it answers. */
   key: string;
   hits: Cs2Hit[];
-  /** How many results Steam has sent so far: where the next ones start. */
+  /** How many results Steam has sent so far, readable or not: where the next ones start. */
   received: number;
+  /** How many its last answer held: none means there are no more, whatever the total says. */
+  lastReceived: number;
   total: number;
   walletCurrency: number;
   /** Descriptions were asked for and Steam searched names only. */
@@ -165,7 +167,9 @@ function Browse({ account }: { account: Account }) {
       setFound((had) => ({
         key,
         hits: why === "more" && had?.key === key ? [...had.hits, ...r.results.filter((x) => !had.hits.some((h) => h.id === x.id))] : r.results,
-        received: (why === "more" && had?.key === key ? had.received : 0) + r.results.length,
+        // What Steam sent, readable or not: where its next answer starts. One it couldn't be read from doesn't end the list.
+        received: (why === "more" && had?.key === key ? had.received : 0) + r.received,
+        lastReceived: r.received,
         total: r.total,
         walletCurrency: r.walletCurrency,
         namesOnly: form.descriptions && form.text.trim() !== "" && !r.inDescriptions,
@@ -459,7 +463,7 @@ function Browse({ account }: { account: Account }) {
                 </button>
               ))}
             </div>
-            {current && found!.received < total && found!.received % RESULTS_PER_PAGE === 0 && (
+            {current && found!.received < total && found!.lastReceived > 0 && (
               <div className="mt-3 flex justify-center">
                 <Button busy={loading} onClick={() => void ask(found!.received, "more")}>
                   Show more

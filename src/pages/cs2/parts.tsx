@@ -9,7 +9,10 @@ import { money } from "../../lib/format";
 import { useKept } from "../../lib/kept";
 import type { Cs2History } from "../../lib/types";
 
-/** Data that is asked for again whenever `key` changes; an answer that arrives after a newer question is dropped. */
+/**
+ * Data that is asked for again whenever `key` changes; an answer that arrives after a newer question is dropped.
+ * Asked again for the same key (`reload`) and failing, it keeps what was read before and says why in `error`.
+ */
 export function useAsked<T>(key: string | null, ask: () => Promise<T>): { data: T | undefined; error: string | null; loading: boolean; reload: () => void } {
   const [state, setState] = useState<{ key: string | null; data: T | undefined; error: string | null; loading: boolean }>({
     key: null,
@@ -26,7 +29,7 @@ export function useAsked<T>(key: string | null, ask: () => Promise<T>): { data: 
     setState((s) => ({ key, data: s.key === key ? s.data : undefined, error: null, loading: true }));
     latest.current().then(
       (data) => current && setState({ key, data, error: null, loading: false }),
-      (e) => current && setState({ key, data: undefined, error: String(e), loading: false }),
+      (e) => current && setState((s) => ({ key, data: s.key === key ? s.data : undefined, error: String(e), loading: false })),
     );
     return () => {
       current = false;
@@ -111,6 +114,14 @@ export function Chips({
       })}
     </div>
   );
+}
+
+/**
+ * The heading over something that went out without an answer that says how it went: no answer at all,
+ * or one (a timeout of Steam's own, an "OK" with nothing in it) that leaves it open.
+ */
+export function unsureTitle(why: string): string {
+  return /^(No answer came|Steam's \w+ gave no answer)/.test(why) ? "Steam didn't answer" : "Steam didn't say how it went";
 }
 
 /** The box a buyer ticks before a purchase, as in Steam's own purchase dialog. */

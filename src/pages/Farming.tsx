@@ -9,7 +9,7 @@ import { HiddenNotice } from "../components/HiddenNotice";
 import { useAppIds, useHiding } from "../lib/hidden";
 import { useNow } from "../lib/hooks";
 import { EMPTY, useActiveAccount, useApp, useEnsureGames } from "../lib/store";
-import type { FarmGame } from "../lib/types";
+import type { Account, FarmGame } from "../lib/types";
 
 const STATUS: Record<FarmGame["status"], { label: string; tone: Tone }> = {
   idling: { label: "Idling", tone: "run" },
@@ -22,20 +22,25 @@ const STATUS: Record<FarmGame["status"], { label: string; tone: Tone }> = {
 
 export function FarmingPage() {
   const account = useActiveAccount();
-  const status = useApp((s) => (account ? s.farm[account.steamId] : undefined));
+  // Each account starts afresh: the badges checked for one account are not another account's.
+  return account ? <Farming key={account.steamId} account={account} /> : null;
+}
+
+function Farming({ account }: { account: Account }) {
+  const status = useApp((s) => s.farm[account.steamId]);
   const settings = useApp((s) => s.settings);
   const run = useApp((s) => s.run);
   const go = useApp((s) => s.go);
   const now = useNow(1000, !!status?.running);
   const [preview, setPreview] = useState<FarmGame[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  useEnsureGames(account?.steamId);
+  useEnsureGames(account.steamId);
   const running = !!status?.running;
   const games = running || !preview ? (status?.games ?? preview ?? EMPTY) : preview;
   // "Hide NSFW games": the totals still count every game, the table leaves these out.
   const hiding = useHiding(useAppIds(games));
 
-  if (!account || !settings) return null;
+  if (!settings) return null;
   const fs = settings.farming;
   const rows = games.filter((g) => !hiding.hides(g.appid));
   const unseen = games.length - rows.length;

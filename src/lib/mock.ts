@@ -385,6 +385,7 @@ export function createMock() {
     { lowestSell: number | null; highestBuy: number | null; sellListings: number; checkedAt: number; offersAt: number; problem: string | null }
   >();
   let priceRuns = 0;
+  let accountsAsked = 0;
   let priceChecking = false;
   let priceCancelled = false;
 
@@ -459,7 +460,12 @@ export function createMock() {
       },
       update: { ...update },
     }),
-    get_accounts: () => accounts.map(view),
+    // ?accounts=slowfirst: the first answer is held back, so a later ask is answered before it.
+    get_accounts: async () => {
+      const now = structuredClone(accounts.map(view));
+      if (params.get("accounts") === "slowfirst" && accountsAsked++ === 0) await delay(1200);
+      return now;
+    },
     save_settings: ({ settings: s }) => Object.assign(settings, s),
     set_active_account: ({ steamId }) => {
       active = steamId;
@@ -712,8 +718,15 @@ export function createMock() {
     // newer check, or listing, takes over; Cancel stops it.
     // `?prices=slowdown` has "Steam" ask for a pause after the fifth item.
     market_prices: async ({ steamId, hashNames, recheck, first }) => {
+      // ?marketwallet=unknown: neither the wallet nor a price can be read.
+      if (params.get("marketwallet") === "unknown") {
+        await delay(300);
+        throw "Steam's market page showed no wallet";
+      }
       const run = ++priceRuns;
       priceCancelled = false;
+      // As the app does: the wallet first, before any price.
+      emit("market://prices", { steamId, wallet: US_DOLLAR_WALLET, walletKnown: true, items: [] });
       const again = new Set<string>(recheck ?? []);
       const ticked = new Set<string>(first ?? []);
       const names = [...new Set<string>(hashNames)];
@@ -734,11 +747,11 @@ export function createMock() {
         };
       };
       const known = names.filter((n) => priceList.has(n));
-      if (known.length) emit("market://prices", { steamId, wallet: US_DOLLAR_WALLET, items: known.map(info) });
+      if (known.length) emit("market://prices", { steamId, wallet: US_DOLLAR_WALLET, walletKnown: true, items: known.map(info) });
       const old = (at: number) => Date.now() - at > 3600_000;
       const toPrice = names.filter((n) => again.has(n) || !priceList.has(n) || old(priceList.get(n)!.checkedAt));
       const ask = names.filter((n) => again.has(n) || !priceList.has(n) || old(priceList.get(n)!.offersAt));
-      const report = () => ({ currency: 1, wallet: US_DOLLAR_WALLET, items: names.filter((n) => priceList.has(n)).map(info) });
+      const report = () => ({ currency: 1, wallet: US_DOLLAR_WALLET, walletKnown: true, items: names.filter((n) => priceList.has(n)).map(info) });
       if (!ask.length) return report();
       while (priceChecking) await delay(50);
       const stop = () => priceCancelled || run !== priceRuns;
@@ -773,7 +786,7 @@ export function createMock() {
               priceList.set(name, { lowestSell: b.lowestSell, highestBuy: null, sellListings: b.sellListings, checkedAt: Date.now(), offersAt: 0, problem: null });
               unpriced.delete(name);
             }
-            emit("market://prices", { steamId, wallet: US_DOLLAR_WALLET, items: part.map(info) });
+            emit("market://prices", { steamId, wallet: US_DOLLAR_WALLET, walletKnown: true, items: part.map(info) });
           }
         }
         // The ticked ones first, then those still without a price; once
@@ -796,7 +809,7 @@ export function createMock() {
           if (stop()) break;
           const name = order[i];
           priceList.set(name, { ...book(name), checkedAt: Date.now(), offersAt: Date.now() });
-          emit("market://prices", { steamId, wallet: US_DOLLAR_WALLET, items: [info(name)] });
+          emit("market://prices", { steamId, wallet: US_DOLLAR_WALLET, walletKnown: true, items: [info(name)] });
         }
         if (!stop() || priceCancelled) emit("market://progress", { task: "prices", done: order.length, total: order.length, message: "Done" });
       } finally {
@@ -807,7 +820,7 @@ export function createMock() {
     market_sell: async ({ items }) => {
       priceRuns++;
       const out = [];
-      for (const it of items) for (const id of it.assetIds) out.push({ assetId: id, ok: true, needsConfirmation: true, message: "" });
+      for (const it of items) for (const id of it.assetIds) out.push({ assetId: id, ok: true, needsConfirmation: true, message: "", unsure: false });
       await delay(700);
       return out;
     },
@@ -868,6 +881,10 @@ export function createMock() {
     async invoke(cmd: string, args: Record<string, unknown> = {}) {
       const h = handlers[cmd];
       if (!h) throw new Error(`mock: no handler for ${cmd}`);
+      // What the preview was asked, in order, and with what: for checks that count how often something was sent.
+      const w = window as unknown as { __asked?: string[]; __askedWith?: [string, Record<string, unknown>][] };
+      (w.__asked ??= []).push(cmd);
+      (w.__askedWith ??= []).push([cmd, args]);
       return await h(args as Record<string, any>);
     },
     listen(event: string, cb: Cb) {

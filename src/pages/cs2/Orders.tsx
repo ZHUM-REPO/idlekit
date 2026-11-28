@@ -2,7 +2,7 @@
 // what is waiting to buy, with taking a listing back and cancelling an order.
 import { RefreshCw, Trash, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Button, Empty, Pill, cx } from "../../components/ui";
+import { Button, Callout, Empty, Pill, cx } from "../../components/ui";
 import { api } from "../../lib/api";
 import { useCs2, useCs2Store } from "../../lib/cs2";
 import { money, plural } from "../../lib/format";
@@ -26,7 +26,7 @@ export function OrdersTab({ account }: { account: Account }) {
   const load = () => useCs2Store.getState().loadMine(steamId);
 
   useEffect(() => {
-    if (!mine && !mineLoading) void load();
+    useCs2Store.getState().need(steamId, "mine");
     // Once per account, when the tab opens.
   }, [steamId]);
   // Fresh listings start with nothing selected.
@@ -52,9 +52,13 @@ export function OrdersTab({ account }: { account: Account }) {
     setRemoving(true);
     const n = await run(null, () => api.removeListings(steamId, [...selected]));
     setRemoving(false);
-    if (n === undefined) return;
-    useApp.getState().toast(`Removed ${n} listing(s)`, "ok");
+    // Read again whatever came back: a removal that failed halfway, or went through without an answer, still took listings off.
     void load();
+    if (n === undefined) {
+      void useCs2Store.getState().loadInventory(steamId);
+      return;
+    }
+    useApp.getState().toast(`Removed ${n} listing(s)`, "ok");
     // What was taken off the market is back in the inventory.
     if (n > 0) void useCs2Store.getState().loadInventory(steamId);
   };
@@ -65,10 +69,9 @@ export function OrdersTab({ account }: { account: Account }) {
       return true;
     });
     setCancelling(null);
-    if (done) {
-      useApp.getState().toast("Buy order cancelled", "ok");
-      void load();
-    }
+    if (done) useApp.getState().toast("Buy order cancelled", "ok");
+    // Read again either way: a cancel that got no answer may have gone through.
+    void load();
   };
 
   return (
@@ -85,6 +88,14 @@ export function OrdersTab({ account }: { account: Account }) {
           </Button>
         </div>
       </div>
+      {mine.unread > 0 && (
+        <div className="mb-3">
+          <Callout tone="run">
+            This account has {mine.unread.toLocaleString()} more listings than IdleKit reads in one go. CS2 items among those aren't shown here: Steam's own market page has
+            them all.
+          </Callout>
+        </div>
+      )}
       {mine.listings.length === 0 ? (
         <Empty title="Nothing listed" body="CS2 items you list from the Sell tab show up here." />
       ) : (

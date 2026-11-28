@@ -1,4 +1,5 @@
 //! Tauri commands: the API the React UI calls via `invoke`.
+use crate::sync::Locked;
 use crate::config::{Account, ImportedTiming, ManualGame, Settings};
 use crate::desktop::{self, DesktopInfo};
 use crate::features::farming::{FarmGame, FarmStatus, FarmingManager};
@@ -679,7 +680,7 @@ pub struct AchView {
 #[tauri::command]
 pub async fn ach_open(app: State<'_, App>, steam_id: String, appid: u32) -> CmdResult<AchView> {
     app.require_local_client(&steam_id).map_err(anyhow_err)?;
-    app.ach_open.lock().unwrap().insert(appid);
+    app.ach_open.locked().insert(appid);
     let result = async {
         // Two slow parts at the same time: the game starting in Steam, and its
         // unlock rates coming from the web.
@@ -967,6 +968,9 @@ pub struct PriceReport {
     pub currency: u32,
     /// The wallet's fee numbers, so the page computes "you receive" the same way.
     pub wallet: market::Wallet,
+    /// Steam has said which currency the wallet is in. False while it is
+    /// only assumed (a US-dollar one): no amount is to be shown as if known.
+    pub wallet_known: bool,
     pub items: Vec<PriceInfo>,
 }
 
@@ -977,11 +981,13 @@ pub struct PriceReport {
 struct PricesUpdate {
     steam_id: String,
     wallet: market::Wallet,
+    /// As in [`PriceReport`]: false while the wallet is only assumed.
+    wallet_known: bool,
     items: Vec<PriceInfo>,
 }
 
-fn emit_prices(steam_id: &str, wallet: &market::Wallet, items: Vec<PriceInfo>) {
-    logbus::emit("market://prices", PricesUpdate { steam_id: steam_id.into(), wallet: *wallet, items });
+fn emit_prices(steam_id: &str, wallet: &market::Wallet, from: WalletFrom, items: Vec<PriceInfo>) {
+    logbus::emit("market://prices", PricesUpdate { steam_id: steam_id.into(), wallet: *wallet, wallet_known: from != WalletFrom::Assumed, items });
 }
 
 fn now_ms() -> i64 {
@@ -1144,6 +1150,7 @@ struct Searching<'a> {
     steam_id: &'a str,
     settings: &'a crate::config::MarketSettings,
     wallet: market::Wallet,
+    wallet_from: WalletFrom,
     plan: &'a pricing::Plan,
     /// The items to price.
     wanted: &'a HashSet<&'a str>,
@@ -1224,7 +1231,7 @@ impl Searching<'_> {
                     ),
                 );
                 if !new.is_empty() {
-                    emit_prices(self.steam_id, &self.wallet, new);
+                    emit_prices(self.steam_id, &self.wallet, self.wallet_from, new);
                 }
                 // The bar stays for the buy orders: it isn't shown as full here.
                 if !(self.stopped)() && self.priced.len() < self.wanted.len() {
@@ -1383,7 +1390,7 @@ impl Reading<'_> {
                     pricing::Answer::Busy => return,
                 };
                 if let Some(info) = info {
-                    emit_prices(self.steam_id, &self.wallet, vec![info.clone()]);
+                    emit_prices(self.steam_id, &self.wallet, self.wallet_from, vec![info.clone()]);
                     self.prices.insert(name.to_string(), info);
                 }
                 self.done += 1;
@@ -1391,7 +1398,7 @@ impl Reading<'_> {
                     self.doing = READING_OFFERS;
                 }
                 if !(self.stopped)() {
-                    progress("prices", self.done, self.total, time_left(self.doing, self.total - self.done, self.every));
+                    progress("prices", self.done, self.total, time_left(self.doing, self.total.saturating_sub(self.done), self.every));
                 }
                 if self.since_saved >= 10 || (self.since_saved > 0 && self.saved_at.elapsed() >= Duration::from_secs(30)) {
                     self.save();
@@ -1440,6 +1447,12 @@ pub async fn market_prices(
     let ws = app.web_session(&steam_id).await.map_err(anyhow_err)?;
     let settings = app.settings().market;
     let (wallet, wallet_from) = price_wallet(&app, &ws, &steam_id).await;
+    // The window learns the wallet's currency at once, before any price is
+    // in: until it does, it writes no amount out as money. Not a wallet that
+    // is only assumed: Steam's prices say which currency that one is in.
+    if wallet_from != WalletFrom::Assumed {
+        emit_prices(&steam_id, &wallet, wallet_from, Vec::new());
+    }
 
     // Each item once, in the order given.
     let mut named = HashSet::new();
@@ -1471,16 +1484,17 @@ pub async fn market_prices(
             }
         }
     });
-    let report = |prices: &HashMap<String, PriceInfo>, wallet: market::Wallet| PriceReport {
+    let report = |prices: &HashMap<String, PriceInfo>, wallet: market::Wallet, from: WalletFrom| PriceReport {
         currency: wallet.currency,
         wallet,
+        wallet_known: from != WalletFrom::Assumed,
         items: names.iter().filter_map(|n| prices.get(n).cloned()).collect(),
     };
     if !prices.is_empty() {
-        emit_prices(&steam_id, &wallet, names.iter().filter_map(|n| prices.get(n).cloned()).collect());
+        emit_prices(&steam_id, &wallet, wallet_from, names.iter().filter_map(|n| prices.get(n).cloned()).collect());
     }
     if to_read.is_empty() {
-        return Ok(report(&prices, wallet));
+        return Ok(report(&prices, wallet, wallet_from));
     }
 
     // One run asks Steam at a time: one under way stops once it sees this
@@ -1493,7 +1507,7 @@ pub async fn market_prices(
     let broken = AtomicBool::new(false);
     let stop = || cancelled() || app.price_runs.load(Ordering::SeqCst) != run || broken.load(Ordering::SeqCst);
     if stop() {
-        return Ok(report(&prices, wallet));
+        return Ok(report(&prices, wallet, wallet_from));
     }
     let total = to_read.len();
     let every = Duration::from_millis(settings.delay_ms.max(300));
@@ -1617,6 +1631,7 @@ pub async fn market_prices(
             steam_id: &steam_id,
             settings: &settings,
             wallet,
+            wallet_from: reading.wallet_from,
             plan: &plan,
             wanted: &wanted,
             stopped: &stop,
@@ -1736,7 +1751,7 @@ pub async fn market_prices(
     // Saved before letting go, so the next run doesn't write the file at the same time.
     app.save_prices();
     drop(pacer);
-    let Reading { wallet, prices, doing, done, unpriced: without_price, unread, failed_from_start, first_problem, not_on_market, paused_for, .. } = reading;
+    let Reading { wallet, wallet_from, prices, doing, done, unpriced: without_price, unread, failed_from_start, first_problem, not_on_market, paused_for, .. } = reading;
     let took_secs = started.elapsed().as_secs_f64();
     let took = took_words(took_secs);
     if !not_on_market.is_empty() {
@@ -1810,7 +1825,7 @@ pub async fn market_prices(
             return Err(why);
         }
     }
-    Ok(report(&prices, wallet))
+    Ok(report(&prices, wallet, wallet_from))
 }
 
 #[derive(Deserialize)]
@@ -1851,15 +1866,17 @@ pub async fn market_sell(app: State<'_, App>, steam_id: String, items: Vec<SellR
             let r = market::sell(&ws, asset, seller).await.unwrap_or_else(|e| {
                 ended = community::session_ended(&e);
                 app.web_failed(&steam_id, &ws, &e);
-                SellOutcome { asset_id: asset.clone(), ok: false, needs_confirmation: false, message: format!("{e:#}") }
+                SellOutcome::refused(asset, format!("{e:#}"))
             });
             if r.needs_confirmation {
                 pending_confirmations += 1;
             }
             if r.ok {
                 logbus::debug("market", format!("{}: listed{}", item.market_hash_name, if r.needs_confirmation { ", to confirm in the Steam mobile app" } else { "" }));
+            } else if r.unsure {
+                logbus::warn("market", format!("{}: no telling whether it was listed. {}", item.market_hash_name, r.message));
             } else {
-                logbus::warn("market", format!("{}: {}", item.market_hash_name, r.message));
+                logbus::warn("market", format!("{}: not listed. {}", item.market_hash_name, r.message));
             }
             out.push(r);
             done += 1;
@@ -1875,13 +1892,15 @@ pub async fn market_sell(app: State<'_, App>, steam_id: String, items: Vec<SellR
     }
     progress("sell", total, total, "Done");
     let ok = out.iter().filter(|o| o.ok).count();
+    let unsure = out.iter().filter(|o| o.unsure).count();
     logbus::info(
         "market",
-        format!("Listed {ok} of {total} item(s) in {} s{}", started.elapsed().as_secs(), if pending_confirmations > 0 {
-            format!("; {pending_confirmations} need confirming in the Steam mobile app")
-        } else {
-            String::new()
-        }),
+        format!(
+            "Listed {ok} of {total} item(s) in {} s{}{}",
+            started.elapsed().as_secs(),
+            if pending_confirmations > 0 { format!("; {pending_confirmations} need confirming in the Steam mobile app") } else { String::new() },
+            if unsure > 0 { format!("; {unsure} got no answer and may be listed all the same") } else { String::new() }
+        ),
     );
     Ok(out)
 }

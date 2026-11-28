@@ -438,6 +438,21 @@ mod tests {
     }
 
     #[test]
+    fn a_decimal_where_a_whole_number_goes_refuses_the_whole_save() {
+        // Why the window rounds what is typed into such a box: the settings
+        // are saved as one piece, and one number that doesn't read takes
+        // every other setting in that save with it. In 2.5 "12.5" typed for
+        // the most games at once did that, and went on doing it for every
+        // setting changed afterwards.
+        assert!(serde_json::from_str::<Settings>(r#"{"maxIdleGames":12.5,"theme":"midnight"}"#).is_err());
+        assert!(serde_json::from_str::<Settings>(r#"{"farming":{"checkMinutes":7.5}}"#).is_err());
+        let whole: Settings = serde_json::from_str(r#"{"maxIdleGames":13,"theme":"midnight"}"#).unwrap();
+        assert_eq!((whole.max_idle_games, whole.theme.as_str()), (13, "midnight"));
+        // Hours may have a fraction.
+        assert_eq!(serde_json::from_str::<Settings>(r#"{"farming":{"thresholdHours":2.5}}"#).unwrap().farming.threshold_hours, 2.5);
+    }
+
+    #[test]
     fn how_pages_were_left_is_saved_with_the_settings() {
         // settings saved before this existed: every page starts as it always did
         let old: Settings = serde_json::from_str(r#"{"theme":"midnight","hideNsfw":true}"#).unwrap();

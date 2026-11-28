@@ -4,7 +4,7 @@ import { GameArt } from "../components/GameArt";
 import { HiddenNotice } from "../components/HiddenNotice";
 import { Button, Callout, Empty, Field, IconButton, Modal, NumberInput, PageHeader, Select, TextInput, cx } from "../components/ui";
 import { api } from "../lib/api";
-import { clock, hoursText } from "../lib/format";
+import { appIdFrom, clock, hoursText } from "../lib/format";
 import { useNow } from "../lib/hooks";
 import { useAppIds, useHiding } from "../lib/hidden";
 import { useKept, useView } from "../lib/kept";
@@ -553,7 +553,8 @@ function AddGameModal({ account, onClose }: { account: Account; onClose: () => v
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const run = useApp((s) => s.run);
-  const id = Number(appid.replace(/\D/g, ""));
+  // The number, or the one in a pasted store address: never the address's digits run together.
+  const id = appIdFrom(appid);
   return (
     <Modal title="Add a game by AppID" onClose={onClose}>
       <div className="flex flex-col gap-4">
@@ -561,8 +562,8 @@ function AddGameModal({ account, onClose }: { account: Account; onClose: () => v
           For games you own that don't show up, like ones removed from the store. The AppID is the number in the game's store
           or SteamDB URL.
         </p>
-        <Field label="AppID">
-          <TextInput value={appid} onChange={(e) => setAppid(e.target.value)} inputMode="numeric" placeholder="e.g. 440" />
+        <Field label="AppID" hint={appid.trim() !== "" && id === null ? "That isn't an AppID. Type the number, or paste the game's store page address." : undefined}>
+          <TextInput value={appid} onChange={(e) => setAppid(e.target.value)} placeholder="e.g. 440" />
         </Field>
         <Field label="Name" hint="Optional. Shown in your library.">
           <TextInput value={name} onChange={(e) => setName(e.target.value)} placeholder="Team Fortress 2" />
@@ -574,8 +575,9 @@ function AddGameModal({ account, onClose }: { account: Account; onClose: () => v
           <Button
             variant="primary"
             busy={busy}
-            disabled={!id}
+            disabled={id === null}
             onClick={async () => {
+              if (id === null) return;
               setBusy(true);
               await run("Game added", () => api.addManualGame(account.steamId, id, name));
               await useApp.getState().loadGames(account.steamId);

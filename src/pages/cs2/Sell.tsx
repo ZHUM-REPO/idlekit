@@ -6,7 +6,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Callout, Empty, Modal, Pill, TextInput, cx, smallInputClass } from "../../components/ui";
 import { api } from "../../lib/api";
 import { typedAmount, useCs2, useCs2Store } from "../../lib/cs2";
-import { US_DOLLAR_WALLET, money, plural, sellerReceives, suggestPrice } from "../../lib/format";
+import { money, plural, sellerReceives, suggestPrice } from "../../lib/format";
 import { useKept } from "../../lib/kept";
 import { useApp } from "../../lib/store";
 import type { Account, Cs2Depth, Cs2Item } from "../../lib/types";
@@ -35,7 +35,28 @@ function rowsOf(items: Cs2Item[]): Row[] {
 }
 
 /** What an item's order book said, or that it is being read, or why it couldn't be. */
-type Looked = Cs2Depth | "reading" | "none" | { error: string };
+type Book = Cs2Depth | "reading" | "none" | { error: string };
+/** That, and when: a price is only suggested from an order book read a moment ago. */
+interface Looked {
+  at: number;
+  book: Book;
+}
+
+/** How long an order book is gone by, how long before one that couldn't be read is asked for again by itself, and how long one may be on its way. */
+const BOOK_GOOD_FOR_MS = 5 * 60_000;
+const BOOK_TRY_AGAIN_MS = 60_000;
+const BOOK_ON_ITS_WAY_MS = 30_000;
+
+function failed(book: Book): book is { error: string } {
+  return typeof book === "object" && "error" in book;
+}
+
+/** Whether what is known of an order book still stands, so it needn't be asked for now. */
+function stands(looked: Looked | undefined, now: number): boolean {
+  if (!looked) return false;
+  const age = now - looked.at;
+  return age < (looked.book === "reading" ? BOOK_ON_ITS_WAY_MS : failed(looked.book) ? BOOK_TRY_AGAIN_MS : BOOK_GOOD_FOR_MS);
+}
 
 function ProgressBar() {
   const p = useApp((s) => s.marketProgress);
@@ -71,13 +92,24 @@ export function SellTab({ account }: { account: Account }) {
   const [amounts, setAmounts] = useState<Record<string, string>>({});
   const [review, setReview] = useState(false);
   const [busy, setBusy] = useState(false);
-  const wallet = buyer?.wallet ?? US_DOLLAR_WALLET;
+  // Without the wallet there is no telling which currency a price is in, nor what arrives after fees.
+  const wallet = buyer?.wallet ?? null;
+  const [walletAsked, setWalletAsked] = useState<"asking" | "failed" | "read">(buyer ? "read" : "asking");
+  const readWallet = () => {
+    setWalletAsked("asking");
+    void useCs2Store
+      .getState()
+      .loadBuyer(steamId, true)
+      .then((b) => setWalletAsked(b ? "read" : "failed"));
+  };
+  // The time, as far as order books go: looked at again while something is ticked.
+  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     const store = useCs2Store.getState();
-    if (!inventory && !inventoryLoading) void store.loadInventory(steamId);
+    store.need(steamId, "inventory");
     // The wallet's currency and fee numbers, for "you receive".
-    if (!buyer) void store.loadBuyer(steamId, true);
+    if (!buyer) readWallet();
     // Once per account, when the tab opens.
   }, [steamId]);
 
@@ -89,38 +121,50 @@ export function SellTab({ account }: { account: Account }) {
   // What is ticked and still there to sell.
   const ticked = useMemo(() => rows.filter((r) => selected.has(r.key) && r.sellable.length > 0), [rows, selected]);
 
-  // The order books of ticked items are read one after the other, at the market's pace.
+  // The order books of ticked items are read one after the other, at the market's pace: the ones
+  // not read yet, the ones read too long ago to go by, and after a while the ones that couldn't be read.
   const reading = useRef(false);
-  const wanted = useMemo(() => [...new Set(ticked.map((r) => r.item.hashName))].filter((name) => name && books[name] === undefined), [ticked, books]);
+  const wanted = useMemo(() => [...new Set(ticked.map((r) => r.item.hashName))].filter((name) => name && !stands(books[name], Date.now())), [ticked, books, now]);
+  const anyTicked = ticked.length > 0;
+  useEffect(() => {
+    if (!anyTicked) return;
+    const timer = setInterval(() => setNow(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, [anyTicked]);
   useEffect(() => {
     if (reading.current || wanted.length === 0) return;
     reading.current = true;
     const name = wanted[0];
-    setBooks((b) => ({ ...b, [name]: "reading" }));
+    setBooks((b) => ({ ...b, [name]: { at: Date.now(), book: "reading" } }));
     void (async () => {
-      let looked: Looked;
+      let book: Book;
       try {
-        looked = (await api.cs2Book(steamId, name)) ?? "none";
+        book = (await api.cs2Book(steamId, name)) ?? "none";
       } catch (e) {
-        looked = { error: String(e) };
+        book = { error: String(e) };
       }
+      // Kept even if the tab was left meanwhile: nothing stays "on its way" for good.
+      setBooks((b) => ({ ...b, [name]: { at: Date.now(), book } }));
       await new Promise((r) => setTimeout(r, Math.max(300, settings?.market.delayMs ?? 1500)));
       reading.current = false;
-      setBooks((b) => ({ ...b, [name]: looked }));
+      // The next one starts now.
+      setNow(Date.now());
     })();
-    // The next one starts when this one's answer is kept.
   }, [wanted]);
 
+  const lookedOf = (r: Row): Looked | undefined => books[r.item.hashName];
   const depthOf = (r: Row): Cs2Depth | null => {
-    const b = books[r.item.hashName];
+    const b = lookedOf(r)?.book;
     return b && typeof b === "object" && "currency" in b ? b : null;
   };
   /** What the buyer pays for one of a row: what was typed, else a price by the market strategy in Settings. */
   const priceOf = (r: Row): number | null => {
+    if (!wallet) return null;
     const own = typed[r.key];
     if (own !== undefined && own.trim() !== "") return typedAmount(own);
     const d = depthOf(r);
-    if (!d || !settings || d.currency !== wallet.currency) return null;
+    // Never from an order book read a while ago: the market has moved since.
+    if (!d || !settings || d.currency !== wallet.currency || !stands(lookedOf(r), now)) return null;
     return suggestPrice(wallet, d.lowestSell, d.highestBuy, settings.market);
   };
   const amountOf = (r: Row) => {
@@ -129,17 +173,27 @@ export function SellTab({ account }: { account: Account }) {
   };
   const toList = ticked
     .map((r) => ({ row: r, price: priceOf(r), amount: amountOf(r) }))
-    .filter((x): x is { row: Row; price: number; amount: number } => x.price !== null && sellerReceives(x.price, wallet) > 0);
+    .filter((x): x is { row: Row; price: number; amount: number } => x.price !== null && !!wallet && sellerReceives(x.price, wallet) > 0);
   const listings = toList.reduce((n, x) => n + x.amount, 0);
-  const receive = toList.reduce((n, x) => n + sellerReceives(x.price, wallet) * x.amount, 0);
+  const receive = wallet ? toList.reduce((n, x) => n + sellerReceives(x.price, wallet) * x.amount, 0) : 0;
 
-  const toggle = (key: string) =>
+  const toggle = (row: Row) => {
+    // Ticking an item whose order book couldn't be read asks for it again at once.
+    const looked = lookedOf(row);
+    if (!selected.has(row.key) && looked && failed(looked.book)) {
+      setBooks((b) => {
+        const { [row.item.hashName]: _gone, ...rest } = b;
+        return rest;
+      });
+    }
+    setNow(Date.now());
     setSelected((s) => {
       const next = new Set(s);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      if (next.has(row.key)) next.delete(row.key);
+      else next.add(row.key);
       return next;
     });
+  };
 
   const sell = async () => {
     setBusy(true);
@@ -150,12 +204,14 @@ export function SellTab({ account }: { account: Account }) {
     if (!out) return;
     const ok = out.filter((o) => o.ok).length;
     const confirm = out.filter((o) => o.ok && o.needsConfirmation).length;
-    const failed = out.find((o) => !o.ok);
+    // A refusal says why; one that went out and got no answer isn't a refusal, and says to look.
+    const failed = out.find((o) => !o.ok && !o.unsure) ?? out.find((o) => !o.ok);
+    const refused = out.some((o) => !o.ok && !o.unsure);
     useApp
       .getState()
       .toast(
         `Listed ${ok} of ${out.length}${confirm ? `; ${confirm} to confirm in the Steam mobile app` : ""}${failed ? `. ${failed.message}` : ""}`,
-        failed ? (ok ? "info" : "error") : "ok",
+        failed ? (ok || !refused ? "info" : "error") : "ok",
       );
     setSelected(new Set());
     setTyped({});
@@ -184,6 +240,21 @@ export function SellTab({ account }: { account: Account }) {
   return (
     <div>
       <ProgressBar />
+      {!wallet && walletAsked === "failed" && (
+        <div className="mb-4">
+          <Callout tone="bad">
+            <div className="font-medium">Your wallet couldn't be read</div>
+            <div className="mt-1">
+              Without it there is no telling which currency a price is in, or what you would receive after Steam's fees, so nothing can be listed from here for now.
+            </div>
+            <div className="mt-3">
+              <Button size="sm" onClick={readWallet}>
+                Try again
+              </Button>
+            </div>
+          </Callout>
+        </div>
+      )}
       <div className="mb-3 flex flex-wrap items-center gap-3">
         <div className="relative min-w-[220px] flex-1">
           <Search size={15} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-faint" />
@@ -226,7 +297,7 @@ export function SellTab({ account }: { account: Account }) {
               {shown.map((r) => {
                 const sel = selected.has(r.key);
                 const can = r.sellable.length > 0;
-                const looked = books[r.item.hashName];
+                const looked = lookedOf(r)?.book;
                 const d = depthOf(r);
                 const price = sel ? priceOf(r) : null;
                 const none = looked === "reading" ? "…" : "—";
@@ -237,13 +308,13 @@ export function SellTab({ account }: { account: Account }) {
                       ? "Its order book is on the way"
                       : looked === "none"
                         ? "Steam has no market for this item"
-                        : "error" in looked
-                          ? looked.error
+                        : failed(looked)
+                          ? `${looked.error}. Tick the item again to ask once more`
                           : undefined;
                 return (
                   <tr key={r.key} className={cx("border-t border-line first:border-t-0", sel && "bg-raised/50", !can && "opacity-70")}>
                     <td className="px-4 py-2">
-                      <input type="checkbox" className="size-4 accent-[var(--ink)]" checked={sel} disabled={!can} onChange={() => toggle(r.key)} aria-label={`Select ${r.item.name}`} />
+                      <input type="checkbox" className="size-4 accent-[var(--ink)]" checked={sel} disabled={!can} onChange={() => toggle(r)} aria-label={`Select ${r.item.name}`} />
                     </td>
                     <td className="py-2">
                       <div className="flex items-center gap-3">
@@ -289,14 +360,14 @@ export function SellTab({ account }: { account: Account }) {
                       <input
                         aria-label={`Price a buyer pays for ${r.item.name}`}
                         inputMode="decimal"
-                        disabled={!sel}
+                        disabled={!sel || !wallet}
                         placeholder={sel && price !== null ? (price / 100).toFixed(2) : ""}
                         value={typed[r.key] ?? ""}
                         onChange={(e) => setTyped((t) => ({ ...t, [r.key]: e.target.value }))}
                         className={cx(smallInputClass, "num w-24 text-right")}
                       />
                     </td>
-                    <td className="num px-4 py-2 text-right">{price !== null ? money(sellerReceives(price, wallet), wallet.currency) : "—"}</td>
+                    <td className="num px-4 py-2 text-right">{price !== null && wallet ? money(sellerReceives(price, wallet), wallet.currency) : "—"}</td>
                   </tr>
                 );
               })}
@@ -305,7 +376,7 @@ export function SellTab({ account }: { account: Account }) {
         </div>
       )}
 
-      {review && (
+      {review && wallet && (
         <Modal title="List these on the market?" onClose={busy ? () => undefined : () => setReview(false)} width={520}>
           <div className="max-h-[300px] overflow-auto rounded-lg border border-line">
             {toList.map((x, i) => (

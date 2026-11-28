@@ -5,10 +5,13 @@ mod config;
 mod desktop;
 mod features;
 mod logbus;
+#[cfg(test)]
+mod mangled;
 mod net;
 mod secrets;
 mod state;
 mod steam;
+mod sync;
 mod updates;
 
 use config::Account;

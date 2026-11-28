@@ -11,7 +11,7 @@ import { plural } from "../../lib/format";
 import { useKept } from "../../lib/kept";
 import { useApp } from "../../lib/store";
 import type { Account, Cs2Item, TradeItem, TradeOffer, TradeOutcome } from "../../lib/types";
-import { ItemIcon, ItemName, Wear } from "./parts";
+import { ItemIcon, ItemName, Wear, unsureTitle } from "./parts";
 
 type Sub = "received" | "sent" | "new";
 
@@ -75,6 +75,20 @@ function outcomeText(o: TradeOutcome, done: string): string {
   return o.needsConfirmation ? `${done}. Confirm it ${o.byEmail ? "by e-mail" : "in the Steam mobile app"} to complete it.` : `${done}.`;
 }
 
+/** What Steam said to sending or accepting an offer. An answer that never came, or says nothing, is not a refusal: it may have gone through. */
+function Outcome({ result, done, maybe }: { result: TradeOutcome; done: string; maybe: string }) {
+  if (result.unsure)
+    return (
+      <Callout tone="run">
+        <div className="font-medium">{unsureTitle(result.message || "No answer came from Steam")}</div>
+        <div className="mt-1">
+          {(result.message || "No answer came from Steam").replace(/[.\s]+$/, "")}. {maybe}
+        </div>
+      </Callout>
+    );
+  return <Callout tone={result.ok ? "ok" : "bad"}>{outcomeText(result, done)}</Callout>;
+}
+
 function OfferCard({ steamId, offer, onChanged }: { steamId: string; offer: TradeOffer; onChanged: () => void }) {
   const run = useApp((s) => s.run);
   const [accepting, setAccepting] = useState(false);
@@ -104,15 +118,17 @@ function OfferCard({ steamId, offer, onChanged }: { steamId: string; offer: Trad
       // would take the answered offer, and what Steam said about it, off the screen.
       setResult(await api.tradeAccept(steamId, offer.id, offer.partner));
     } catch (e) {
-      setResult({ ok: false, offerId: null, needsConfirmation: false, byEmail: false, message: String(e) });
+      setResult({ ok: false, offerId: null, needsConfirmation: false, byEmail: false, message: String(e), unsure: false });
     } finally {
       setBusy(null);
     }
   };
 
+  // Accepted, or maybe accepted: either way it isn't to be answered a second time from here.
+  const answered = !!result && (result.ok || result.unsure);
   const closeAccepting = () => {
     setAccepting(false);
-    if (result?.ok) onChanged();
+    if (answered) onChanged();
   };
 
   return (
@@ -168,12 +184,16 @@ function OfferCard({ steamId, offer, onChanged }: { steamId: string; offer: Trad
           </div>
           <div className="mt-3">
             {result ? (
-              <Callout tone={result.ok ? "ok" : "bad"}>{outcomeText(result, "Accepted")}</Callout>
+              <Outcome
+                result={result}
+                done="Accepted"
+                maybe="The trade may have been accepted all the same. The offers are read again when you close this: look at them, and at your inventory, before accepting it a second time."
+              />
             ) : (
               <Cautions give={offer.give.length} receive={offer.receive.length} />
             )}
           </div>
-          {!result?.ok && (
+          {!answered && (
             <label className="mt-4 flex cursor-pointer items-start gap-2.5 text-[13px]">
               <input type="checkbox" className="mt-0.5 size-4 accent-[var(--ink)]" checked={checked} onChange={(e) => setChecked(e.target.checked)} />
               <span>I have looked at both sides and want this trade.</span>
@@ -181,9 +201,9 @@ function OfferCard({ steamId, offer, onChanged }: { steamId: string; offer: Trad
           )}
           <div className="mt-4 flex justify-end gap-2">
             <Button onClick={closeAccepting} disabled={busy !== null}>
-              {result?.ok ? "Close" : "Cancel"}
+              {answered ? "Close" : "Cancel"}
             </Button>
-            {!result?.ok && (
+            {!answered && (
               <Button variant="primary" busy={busy === "accept"} disabled={!checked} onClick={() => void accept()}>
                 Accept the trade
               </Button>
@@ -259,7 +279,7 @@ function asTradeItems(items: Cs2Item[]): TradeItem[] {
 }
 
 function NewOffer({ steamId, onSent }: { steamId: string; onSent: () => void }) {
-  const { inventory, inventoryLoading } = useCs2(steamId);
+  const { inventory } = useCs2(steamId);
   // The link is kept only while IdleKit runs: its token is the other player's to give out.
   const [link, setLink] = useKept(`cs2.trade.link.${steamId}`, "");
   const [partner, setPartner] = useKept<{ link: string; partner: string; items: Cs2Item[] } | null>(`cs2.trade.partner.${steamId}`, null);
@@ -274,7 +294,7 @@ function NewOffer({ steamId, onSent }: { steamId: string; onSent: () => void }) 
   const [result, setResult] = useState<TradeOutcome | null>(null);
 
   useEffect(() => {
-    if (!inventory && !inventoryLoading) void useCs2Store.getState().loadInventory(steamId);
+    useCs2Store.getState().need(steamId, "inventory");
     // Once per account, when the tab opens.
   }, [steamId]);
 
@@ -314,12 +334,15 @@ function NewOffer({ steamId, onSent }: { steamId: string; onSent: () => void }) 
         setGive(new Set());
         setReceive(new Set());
         setMessage("");
+      }
+      if (o.ok || o.unsure) {
+        // Sent, or maybe sent: the sent offers say which.
         onSent();
         // What was offered may no longer be there to offer again.
         void useCs2Store.getState().loadInventory(steamId);
       }
     } catch (e) {
-      setResult({ ok: false, offerId: null, needsConfirmation: false, byEmail: false, message: String(e) });
+      setResult({ ok: false, offerId: null, needsConfirmation: false, byEmail: false, message: String(e), unsure: false });
     } finally {
       setSending(false);
     }
@@ -394,9 +417,17 @@ function NewOffer({ steamId, onSent }: { steamId: string; onSent: () => void }) 
             <Side title="You receive" items={asTradeItems(result?.ok ? [] : receiving)} empty={result?.ok ? "Sent" : "Nothing"} />
           </div>
           <div className="mt-3">
-            {result ? <Callout tone={result.ok ? "ok" : "bad"}>{outcomeText(result, "Offer sent")}</Callout> : <Cautions give={giving.length} receive={receiving.length} />}
+            {result ? (
+              <Outcome
+                result={result}
+                done="Offer sent"
+                maybe="The offer may have been sent all the same. Look at your sent offers, under Sent, before sending it a second time."
+              />
+            ) : (
+              <Cautions give={giving.length} receive={receiving.length} />
+            )}
           </div>
-          {!result?.ok && (
+          {!result?.ok && !result?.unsure && (
             <label className="mt-4 flex cursor-pointer items-start gap-2.5 text-[13px]">
               <input type="checkbox" className="mt-0.5 size-4 accent-[var(--ink)]" checked={checked} onChange={(e) => setChecked(e.target.checked)} />
               <span>I have looked at both sides and want to offer this trade.</span>
@@ -404,9 +435,9 @@ function NewOffer({ steamId, onSent }: { steamId: string; onSent: () => void }) 
           )}
           <div className="mt-4 flex justify-end gap-2">
             <Button onClick={() => setReview(false)} disabled={sending}>
-              {result?.ok ? "Close" : "Cancel"}
+              {result?.ok || result?.unsure ? "Close" : "Cancel"}
             </Button>
-            {!result?.ok && (
+            {!result?.ok && !result?.unsure && (
               <Button variant="primary" busy={sending} disabled={!checked} onClick={() => void send()}>
                 Send the offer
               </Button>
@@ -424,7 +455,7 @@ export function TradesTab({ account }: { account: Account }) {
   const [sub, setSub] = useKept<Sub>("cs2.trade.sub", "received");
   const load = () => useCs2Store.getState().loadOffers(steamId);
   useEffect(() => {
-    if (!offers && !offersLoading) void load();
+    useCs2Store.getState().need(steamId, "offers");
     // Once per account, when the tab opens.
   }, [steamId]);
 

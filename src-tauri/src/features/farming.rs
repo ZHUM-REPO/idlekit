@@ -6,6 +6,7 @@
 //! Phase 2 — games past the threshold idle a few at a time (default one); drops
 //! are re-checked every N minutes and games are briefly restarted at each
 //! check, which tends to release pending drops sooner.
+use crate::sync::Locked;
 use crate::config::FarmingSettings;
 use crate::logbus;
 use crate::state::App;
@@ -279,19 +280,18 @@ fn named(games: &[FarmGame], appids: impl IntoIterator<Item = u32>) -> String {
 impl FarmingManager {
     pub fn status(&self, steam_id: &str) -> FarmStatus {
         self.status
-            .lock()
-            .unwrap()
+            .locked()
             .get(steam_id)
             .cloned()
             .unwrap_or_else(|| FarmStatus { steam_id: steam_id.to_string(), phase: "idle".into(), ..Default::default() })
     }
 
     pub fn all(&self) -> Vec<FarmStatus> {
-        self.status.lock().unwrap().values().cloned().collect()
+        self.status.locked().values().cloned().collect()
     }
 
     fn set(&self, st: &FarmStatus) {
-        self.status.lock().unwrap().insert(st.steam_id.clone(), st.clone());
+        self.status.locked().insert(st.steam_id.clone(), st.clone());
         logbus::emit("farm://status", st.clone());
     }
 
@@ -321,7 +321,7 @@ impl FarmingManager {
     pub fn start(&self, app: App, steam_id: String) -> Result<()> {
         let token = CancellationToken::new();
         {
-            let mut runs = self.runs.lock().unwrap();
+            let mut runs = self.runs.locked();
             if runs.contains_key(&steam_id) {
                 bail!("Card farming is already running for this account");
             }
@@ -339,7 +339,7 @@ impl FarmingManager {
             app.farming.set(&st);
             let result = run(&app, &steam_id, &token, &mut st).await;
             let _ = app.idler.stop_all(&app, &steam_id, Some("farming")).await;
-            app.farming.runs.lock().unwrap().remove(&steam_id);
+            app.farming.runs.locked().remove(&steam_id);
             st.running = false;
             st.active.clear();
             st.next_check_at = 0;
@@ -375,13 +375,13 @@ impl FarmingManager {
     }
 
     pub fn stop(&self, steam_id: &str) {
-        if let Some(t) = self.runs.lock().unwrap().get(steam_id) {
+        if let Some(t) = self.runs.locked().get(steam_id) {
             t.cancel();
         }
     }
 
     pub fn stop_everything(&self) {
-        for t in self.runs.lock().unwrap().values() {
+        for t in self.runs.locked().values() {
             t.cancel();
         }
     }

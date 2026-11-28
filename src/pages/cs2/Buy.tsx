@@ -2,28 +2,42 @@
 // to buy at up to a price. Nothing is sent before the buyer has seen the
 // total, agreed to Steam's terms and pressed the button; what Steam asks to
 // be confirmed in the mobile app is waited for, and can be given up on.
-import { useEffect, useRef, useState } from "react";
+// What went out and got no answer back is never called failed: it may have
+// gone through, and is said to be unknown until the buyer has looked.
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Callout, Modal, inputClass } from "../../components/ui";
 import { api } from "../../lib/api";
 import { typedAmount, useCs2, useCs2Store } from "../../lib/cs2";
 import { currencyCode, money, sellerReceives } from "../../lib/format";
 import type { Cs2Bought, Cs2Buyer, Cs2Depth, Cs2Listing, Cs2OrderStatus } from "../../lib/types";
-import { Agree, ItemIcon, ItemName, Line, Wear } from "./parts";
+import { Agree, ItemIcon, ItemName, Line, Wear, unsureTitle } from "./parts";
 
 /** How often Steam is asked whether a purchase was confirmed, and for how long. */
 const CONFIRM_EVERY_MS = 3000;
 const CONFIRM_TRIES = 40;
+/** How many asks in a row may bring no answer, while a purchase waits to be confirmed, before the wait is ended. */
+const UNANSWERED_IN_A_ROW = 4;
+/** The most a price can be for the fee arithmetic here (32 bits of minor units): dearer than that is left to Steam's own page. */
+const MOST_MINOR = 0xffff_ffff;
 
 type Phase =
   | { at: "review" }
   | { at: "sending" }
   | { at: "confirming"; tries: number }
   | { at: "done"; result: Cs2Bought }
-  | { at: "refused"; why: string };
+  | { at: "refused"; why: string }
+  /** It went out, and no answer says how it went. */
+  | { at: "unsure"; why: string };
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Sends a purchase once, then, when Steam wants it confirmed, asks again every few seconds until it is, it is refused or the wait is given up. */
+/**
+ * Sends a purchase once, then, when Steam wants it confirmed, asks again every few seconds until it is, it is refused or the wait is given up.
+ *
+ * Three ways an ask can end are kept apart: Steam answered (bought, refused, or still waiting); the ask never left or was turned down
+ * before the market saw it (the command fails: nothing happened); and the ask went out and no answer says how it went (`unsure`: it may
+ * have gone through). The last is never called "not bought".
+ */
 function usePurchase(send: (confirmation: string | null) => Promise<Cs2Bought>) {
   const [phase, setPhase] = useState<Phase>({ at: "review" });
   const alive = useRef(true);
@@ -38,23 +52,77 @@ function usePurchase(send: (confirmation: string | null) => Promise<Cs2Bought>) 
   const start = async () => {
     gaveUp.current = false;
     setPhase({ at: "sending" });
-    try {
-      let r = await send(null);
-      for (let tries = 1; r.needsConfirmation && r.confirmationId; tries++) {
-        if (!alive.current || gaveUp.current) return;
-        if (tries > CONFIRM_TRIES) {
-          setPhase({ at: "refused", why: "It wasn't confirmed in time, so nothing was bought. Start again when you have the Steam mobile app at hand." });
-          return;
-        }
-        setPhase({ at: "confirming", tries });
-        await wait(CONFIRM_EVERY_MS);
-        if (!alive.current || gaveUp.current) return;
-        r = await send(r.confirmationId);
+    let confirmation: string | null = null;
+    let tries = 0;
+    // Asks in a row, while waiting, that brought no answer.
+    let unanswered = 0;
+    // One of them went out and nothing came back: it may be the one that completed the purchase.
+    let maybeDone = false;
+    for (;;) {
+      let r: Cs2Bought | null = null;
+      let failed = "";
+      try {
+        r = await send(confirmation);
+      } catch (e) {
+        failed = String(e);
       }
       if (!alive.current) return;
-      setPhase(r.ok ? { at: "done", result: r } : { at: "refused", why: r.message || "Steam refused without saying why." });
-    } catch (e) {
-      if (alive.current) setPhase({ at: "refused", why: String(e) });
+      if (gaveUp.current) {
+        // Stopped while this ask was on its way: what it brought back still counts.
+        if (r?.ok) setPhase({ at: "done", result: r });
+        else if (r?.unsure) setPhase({ at: "unsure", why: r.message });
+        return;
+      }
+      if (confirmation === null) {
+        // The first send. What never left, or was turned down, bought nothing.
+        if (!r) {
+          setPhase({ at: "refused", why: failed });
+          return;
+        }
+        if (r.unsure) {
+          setPhase({ at: "unsure", why: r.message });
+          return;
+        }
+      } else if (!r || r.unsure) {
+        // An ask while waiting that brought no answer says nothing about the purchase, which still waits at Steam: keep asking.
+        if (r) maybeDone = true;
+        if (++unanswered >= UNANSWERED_IN_A_ROW) {
+          setPhase(
+            maybeDone
+              ? { at: "unsure", why: r ? r.message : failed }
+              : { at: "refused", why: `Steam couldn't be asked whether it was confirmed, so nothing was bought (${failed}). Decline the request in the Steam mobile app if it is still there.` },
+          );
+          return;
+        }
+        r = null;
+      }
+      if (r) {
+        unanswered = 0;
+        if (r.ok) {
+          setPhase({ at: "done", result: r });
+          return;
+        }
+        if (!r.needsConfirmation || !r.confirmationId) {
+          // Steam says no. After an ask that got no answer, that "no" may be about a purchase the lost ask completed.
+          const why = r.message || "Steam refused without saying why.";
+          setPhase(maybeDone ? { at: "unsure", why: `An ask got no answer, and Steam then said: ${why}` } : { at: "refused", why });
+          return;
+        }
+        // Steam still waits, so no ask before this one completed it.
+        maybeDone = false;
+        confirmation = r.confirmationId;
+      }
+      if (++tries > CONFIRM_TRIES) {
+        setPhase(
+          maybeDone
+            ? { at: "unsure", why: "It wasn't confirmed in time, and one ask in between got no answer" }
+            : { at: "refused", why: "It wasn't confirmed in time, so nothing was bought. Start again when you have the Steam mobile app at hand." },
+        );
+        return;
+      }
+      setPhase({ at: "confirming", tries });
+      await wait(CONFIRM_EVERY_MS);
+      if (!alive.current || gaveUp.current) return;
     }
   };
   const giveUp = () => {
@@ -62,6 +130,59 @@ function usePurchase(send: (confirmation: string | null) => Promise<Cs2Bought>) 
     setPhase({ at: "refused", why: "Stopped waiting, so nothing was bought. Decline the request in the Steam mobile app if it is still there." });
   };
   return { phase, start, giveUp, back: () => setPhase({ at: "review" }) };
+}
+
+/** The wallet before and now, as plain facts: what a purchase without an answer can be judged by. */
+function WalletSince({ steamId, before }: { steamId: string; before: number | null }) {
+  const buyer = useCs2(steamId).buyer;
+  const [read, setRead] = useState<"reading" | "read" | "failed">("reading");
+  useEffect(() => {
+    let on = true;
+    // A moment first: Steam takes one to take a purchase off the wallet.
+    const timer = setTimeout(() => {
+      void useCs2Store
+        .getState()
+        .loadBuyer(steamId, true)
+        .then((b) => on && setRead(b ? "read" : "failed"));
+    }, 1500);
+    return () => {
+      on = false;
+      clearTimeout(timer);
+    };
+  }, [steamId]);
+  if (read === "reading") return <>Reading your wallet again…</>;
+  if (read === "failed" || !buyer || buyer.balance === null || before === null) return <>Your wallet couldn't be read again just now.</>;
+  return buyer.balance === before ? (
+    <>
+      Your wallet still has <span className="num">{money(before, buyer.currency)}</span>. If it stays that way, nothing was bought.
+    </>
+  ) : (
+    <>
+      Your wallet had <span className="num">{money(before, buyer.currency)}</span> before and has <span className="num">{money(buyer.balance, buyer.currency)}</span> now.
+    </>
+  );
+}
+
+/** Said when something went out and no answer tells how it went. */
+function Unsure({ why, then, steamId, before, onClose }: { why: string; then: ReactNode; steamId: string; before: number | null; onClose: () => void }) {
+  return (
+    <div className="mt-4">
+      <Callout tone="run">
+        <div className="font-medium">{unsureTitle(why)}</div>
+        <div className="mt-1">
+          {why.replace(/[.\s]+$/, "")}. {then}
+        </div>
+        <div className="mt-2 text-muted">
+          <WalletSince steamId={steamId} before={before} />
+        </div>
+      </Callout>
+      <div className="mt-4 flex justify-end">
+        <Button variant="primary" onClick={onClose}>
+          Close
+        </Button>
+      </div>
+    </div>
+  );
 }
 
 /** The tax Steam adds on the fees in some countries, worked out as its purchase dialog does. */
@@ -120,16 +241,31 @@ export function BuyListingDialog({
   const { phase, start, giveUp, back } = usePurchase((confirmation) =>
     api.cs2BuyListing(steamId, { listingId: listing.listingId, hashName: listing.hashName, price: listing.price, fee: listing.fee, currency: listing.currency }, confirmation),
   );
+  // What the wallet held when the purchase was sent: what an unanswered one is judged by.
+  const before = useRef<number | null>(null);
   useEffect(() => {
+    if (phase.at === "unsure") {
+      // Bought or not, the listings are read again: a bought one is gone from them.
+      onBought();
+      return;
+    }
     if (phase.at !== "done") return;
     const store = useCs2Store.getState();
     if (phase.result.balance !== null) store.setBuyerBalance(steamId, phase.result.balance);
     else void store.loadBuyer(steamId, true);
     onBought();
-    // Only when the purchase is done.
+    // Only when the purchase is done, or may be.
   }, [phase.at]);
-  const no = objection(buyer, listing.currency, total);
+  // In a currency of many small units a dear item costs more of them than the fee arithmetic here holds.
+  const tooDear = listing.price > MOST_MINOR || listing.fee > MOST_MINOR || total > MOST_MINOR;
+  const no = tooDear
+    ? "This costs more than IdleKit works out fees for, so it can't be bought from here. Buy it on Steam's own market page."
+    : objection(buyer, listing.currency, total);
   const busy = phase.at === "sending" || phase.at === "confirming";
+  const buy = () => {
+    before.current = buyer?.balance ?? null;
+    void start();
+  };
   return (
     <Modal title="Buy this item" onClose={busy ? () => undefined : onClose} width={480}>
       <div className="flex items-center gap-3">
@@ -165,6 +301,14 @@ export function BuyListingDialog({
         <div className="mt-4">
           <Waiting buyer={buyer} tries={phase.tries} onGiveUp={giveUp} />
         </div>
+      ) : phase.at === "unsure" ? (
+        <Unsure
+          why={phase.why}
+          then="The purchase was sent, and it may have gone through all the same. Look at your CS2 inventory and your wallet before buying this again."
+          steamId={steamId}
+          before={before.current}
+          onClose={onClose}
+        />
       ) : (
         <>
           <div className="mt-4 rounded-lg border border-line bg-well/40 px-4 py-2 text-[13px]">
@@ -216,7 +360,7 @@ export function BuyListingDialog({
             {phase.at === "refused" ? (
               <Button onClick={back}>Back</Button>
             ) : (
-              <Button variant="primary" busy={phase.at === "sending"} disabled={!buyer || !agreed || !!no} onClick={() => void start()}>
+              <Button variant="primary" busy={phase.at === "sending"} disabled={!buyer || !agreed || !!no} onClick={buy}>
                 Buy for {money(total, listing.currency)}
               </Button>
             )}
@@ -256,7 +400,9 @@ export function BuyOrderDialog({
   useEffect(() => {
     void useCs2Store.getState().loadBuyer(steamId).then(() => setAsked(true));
   }, [steamId]);
-  const currency = buyer?.currency ?? depth?.currency ?? 1;
+  // Neither the wallet nor the order book read yet: no currency is named until one is.
+  const knownCurrency = buyer?.currency ?? depth?.currency ?? null;
+  const currency = knownCurrency ?? 1;
   const step = buyer?.wallet.increment ?? 1;
   const start0 = buyNow ? depth?.lowestSell : depth?.highestBuy != null ? depth.highestBuy + step : depth?.lowestSell;
   const [price, setPrice] = useState(start0 ? (start0 / 100).toFixed(2) : "");
@@ -267,6 +413,8 @@ export function BuyOrderDialog({
   const count = /^\d+$/.test(quantity.trim()) ? Number(quantity) : 0;
   const total = each !== null ? each * count : 0;
   const { phase, start, giveUp, back } = usePurchase((confirmation) => api.cs2BuyOrder(steamId, hashName, each ?? 0, count, confirmation));
+  // What the wallet held when the order was sent: what an unanswered one is judged by.
+  const before = useRef<number | null>(null);
   const alive = useRef(true);
   // Set on every mount: a development build mounts everything twice.
   useEffect(() => {
@@ -277,6 +425,11 @@ export function BuyOrderDialog({
   }, []);
   // A new order is looked at a few times: one at or above the cheapest listing buys within moments.
   useEffect(() => {
+    if (phase.at === "unsure") {
+      // Placed or not, the orders are read again: a placed one is among them.
+      onPlaced();
+      return;
+    }
     if (phase.at !== "done") return;
     onPlaced();
     const id = phase.result.orderId;
@@ -303,9 +456,13 @@ export function BuyOrderDialog({
 
   const lowest = depth?.lowestSell ?? null;
   const tooLow = each !== null && buyer ? sellerReceives(each, buyer.wallet) === 0 : false;
+  // More than the 32 bits of minor units an order from here is written in: a number, but not one to send.
+  const tooMuch = each === null && /^\d+([.,]\d{0,2})?$/.test(price.trim()) && Number(price.trim().replace(",", ".")) * 100 >= 4e9;
   const badInput =
     each === null
-      ? "Type the most you would pay for one."
+      ? tooMuch
+        ? "That is more than an order from here can be for. Place it on Steam's own market page."
+        : "Type the most you would pay for one."
       : count < 1 || count > 100
         ? "An order from here is for 1 to 100 of an item."
         : tooLow
@@ -362,11 +519,19 @@ export function BuyOrderDialog({
         <div className="mt-4">
           <Waiting buyer={buyer} tries={phase.tries} onGiveUp={giveUp} />
         </div>
+      ) : phase.at === "unsure" ? (
+        <Unsure
+          why={phase.why}
+          then="The order was sent, and it may have been placed all the same. Look under My orders, and at your wallet, before placing it again."
+          steamId={steamId}
+          before={before.current}
+          onClose={onClose}
+        />
       ) : (
         <>
           <div className="mt-4 grid grid-cols-2 gap-3">
             <label className="text-[12px] text-muted">
-              Most you pay for one, in {currencyCode(currency)}
+              Most you pay for one{knownCurrency !== null ? `, in ${currencyCode(knownCurrency)}` : ""}
               <input
                 className={`${inputClass} num mt-1 w-full`}
                 inputMode="decimal"
@@ -399,7 +564,7 @@ export function BuyOrderDialog({
             )}
           </div>
           <div className="mt-3 rounded-lg border border-line bg-well/40 px-4 py-2 text-[13px]">
-            <Line strong label={count > 1 ? `Up to, for ${count}` : "Up to"} value={each !== null && count > 0 ? money(total, currency) : "—"} />
+            <Line strong label={count > 1 ? `Up to, for ${count}` : "Up to"} value={each !== null && count > 0 && knownCurrency !== null ? money(total, currency) : "—"} />
           </div>
           <div className="mt-2 text-[12px] text-muted">
             {badInput ??
@@ -446,7 +611,15 @@ export function BuyOrderDialog({
             {phase.at === "refused" ? (
               <Button onClick={back}>Back</Button>
             ) : (
-              <Button variant="primary" busy={phase.at === "sending"} disabled={!buyer || !agreed || !!badInput || !!no} onClick={() => void start()}>
+              <Button
+                variant="primary"
+                busy={phase.at === "sending"}
+                disabled={!buyer || !agreed || !!badInput || !!no}
+                onClick={() => {
+                  before.current = buyer?.balance ?? null;
+                  void start();
+                }}
+              >
                 {buysAtOnce ? `Buy ${count > 1 ? `${count} ` : ""}for up to ${money(total, currency)}` : "Place the order"}
               </Button>
             )}

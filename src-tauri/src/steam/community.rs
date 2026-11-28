@@ -126,6 +126,27 @@ pub fn connection_failed(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<reqwest::Error>())
 }
 
+/// Why no answer came, when a request that failed may have reached Steam
+/// all the same: it went out and nothing came back (the connection was cut,
+/// the wait ran out, the answer broke off). `None` when no connection could
+/// be made in the first place, and when Steam answered with a refusal of
+/// its own. What was asked for may have been done: a purchase, an order or
+/// an offer is then not to be called failed, nor sent again unlooked.
+pub fn unanswered(e: &anyhow::Error) -> Option<String> {
+    e.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()).filter(|r| !r.is_connect() && !r.is_builder()).map(crate::net::reason)
+}
+
+/// A page of Steam's that says nobody is signed in, where an answer to a
+/// form was expected: the session ended and nothing was done
+/// ([`SessionEnded`]). Told apart from an answer that says nothing either
+/// way, which leaves a purchase or an offer unsure.
+pub fn signed_out(text: &str) -> Result<()> {
+    if !text.trim_start().starts_with('{') && shown_to(text) == ShownTo::NobodySignedIn {
+        return Err(SessionEnded.into());
+    }
+    Ok(())
+}
+
 /// Who a community page was shown to, from the `g_steamID` every page sets.
 #[derive(Debug, PartialEq)]
 pub enum ShownTo {
@@ -696,7 +717,8 @@ pub fn parse_games_page(html: &str) -> Result<Vec<OwnedGame>> {
     Ok(list
         .iter()
         .filter_map(|g| {
-            let appid = g.get("appid")?.as_u64()? as u32;
+            // A number that isn't an app's is left out, not cut down to one that is.
+            let appid = u32::try_from(g.get("appid")?.as_u64()?).ok()?;
             let minutes = match g.get("playtime_forever") {
                 Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
                 // Old layout gives "hours_forever": "1,234.5"
@@ -710,10 +732,10 @@ pub fn parse_games_page(html: &str) -> Result<Vec<OwnedGame>> {
             Some(OwnedGame {
                 appid,
                 name: g.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
-                playtime_minutes: minutes as u32,
+                playtime_minutes: u32::try_from(minutes).unwrap_or(u32::MAX),
                 icon_hash: g.get("img_icon_url").and_then(|n| n.as_str()).unwrap_or("").to_string(),
                 has_stats: false,
-                last_played: g.get("rtime_last_played").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+                last_played: g.get("rtime_last_played").and_then(|n| n.as_u64()).and_then(|t| u32::try_from(t).ok()).unwrap_or(0),
             })
         })
         .collect())
@@ -766,6 +788,51 @@ pub fn parse_profile_achievements(html: &str, current_year: i32) -> Vec<(String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sign_in_page_instead_of_an_answer_is_the_session_ending() {
+        assert!(session_ended(&signed_out("<html><script>g_steamID = false;</script></html>").unwrap_err()));
+        assert!(signed_out(r#"{"wallet_info":{}}"#).is_ok());
+        assert!(signed_out(r#" {"strError":"g_steamID = false"}"#).is_ok(), "an answer is an answer, whatever it quotes");
+        assert!(signed_out("<html>502 Bad Gateway</html>").is_ok(), "a gateway's page says nothing about the session");
+        assert!(signed_out("").is_ok());
+    }
+
+    /// A stand-in that takes one connection, reads what is sent and hangs up
+    /// without a word: what a purchase meets when the answer is lost.
+    fn hangs_up() -> String {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/market/buylisting/1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                let _ = socket.read(&mut [0u8; 4096]);
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn a_request_that_went_out_and_got_no_answer_may_have_arrived() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // Sent, then the line went dead: Steam may have done what was asked.
+        let cut = client.post(hangs_up()).body("subtotal=7485").send().await.unwrap_err();
+        let cut = anyhow::Error::new(cut.without_url()).context("POST 127.0.0.1/market/buylisting/…");
+        let why = unanswered(&cut).expect("a request that went out may have arrived");
+        assert!(why.starts_with("the connection was lost") && !why.contains("://") && !why.contains("127.0.0.1"), "{why}");
+        // Nobody listening: it never left, so nothing was done.
+        let nobody = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}/", listener.local_addr().unwrap())
+        };
+        let refused = client.post(nobody).send().await.unwrap_err();
+        assert_eq!(unanswered(&anyhow::Error::new(refused.without_url()).context("POST")), None);
+        // Steam's own refusals are answers.
+        assert_eq!(unanswered(&SteamBusy(429).into()), None);
+        assert_eq!(unanswered(&SessionEnded.into()), None);
+        assert_eq!(unanswered(&anyhow!("That isn't a listing's number")), None);
+    }
 
     const BADGES: &str = r#"<html><script>g_steamID = "76561197960265729";</script>
 <div class="badges_sheet">

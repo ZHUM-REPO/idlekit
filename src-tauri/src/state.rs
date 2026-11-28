@@ -1,5 +1,6 @@
 //! Shared application state and the cross-cutting operations features need:
 //! config persistence, per-account web sessions, games lists, local-client checks.
+use crate::sync::Locked;
 use crate::config::{Account, Config};
 use crate::features::{farming::FarmingManager, idler::Idler, unlocker::UnlockerManager};
 use crate::net::Logged;
@@ -125,8 +126,13 @@ pub struct Inner {
     /// Each game's global unlock rates, and when they were fetched.
     ach_percents: Mutex<HashMap<u32, (Instant, Arc<HashMap<String, f64>>)>>,
     pub market_cancel: AtomicBool,
-    /// How many market jobs (pricing, listing, removing) are under way.
+    /// How many market jobs (pricing, listing, removing, buying, sending an
+    /// offer) are under way.
     pub market_busy: AtomicUsize,
+    /// Until when a purchase or an order counts as under way between two
+    /// asks: Steam waits for it to be confirmed, and it is asked about
+    /// again every few seconds.
+    waiting_to_confirm: Mutex<Option<Instant>>,
     /// Which request for prices is the latest: one under way stops when it
     /// sees a newer one, or a listing job, start.
     pub price_runs: AtomicU64,
@@ -168,6 +174,18 @@ impl App {
         MarketJob(self.clone())
     }
 
+    /// A purchase waits to be confirmed and will be asked about again
+    /// shortly: until then it counts as market work under way, so that
+    /// nothing (an update installing by itself) cuts the wait short.
+    pub fn waits_to_confirm(&self, for_the_next: Duration) {
+        *self.waiting_to_confirm.locked() = Some(Instant::now() + for_the_next);
+    }
+
+    /// Whether market work is under way: a job, or a purchase waited on.
+    pub fn market_at_work(&self) -> bool {
+        self.market_busy.load(Ordering::SeqCst) > 0 || self.waiting_to_confirm.locked().is_some_and(|until| until > Instant::now())
+    }
+
     pub fn new(data_dir: PathBuf, pictures_dir: PathBuf) -> Self {
         let config = Config::load(&data_dir);
         let art = ArtResolver::new(&data_dir);
@@ -196,6 +214,7 @@ impl App {
             ach_percents: Mutex::new(HashMap::new()),
             market_cancel: AtomicBool::new(false),
             market_busy: AtomicUsize::new(0),
+            waiting_to_confirm: Mutex::new(None),
             price_runs: AtomicU64::new(0),
             price_pacer: tokio::sync::Mutex::new(pricing::Pacer::default()),
             prices: Mutex::new(None),
@@ -209,7 +228,7 @@ impl App {
 
     /// The prices kept from earlier checks, read from disk the first time.
     pub fn with_prices<R>(&self, f: impl FnOnce(&mut PriceList) -> R) -> R {
-        let mut kept = self.prices.lock().unwrap();
+        let mut kept = self.prices.locked();
         let list = kept.get_or_insert_with(|| {
             PriceList::load(&self.data_dir.join(pricing::FILE), chrono::Utc::now().timestamp_millis())
         });
@@ -226,7 +245,7 @@ impl App {
 
     /// Keeps what each of an inventory's items is, for the market's search.
     pub fn remember_classes(&self, items: &[InvItem]) {
-        let mut classes = self.item_classes.lock().unwrap();
+        let mut classes = self.item_classes.locked();
         for item in items {
             classes.insert(item.market_hash_name.clone(), item.class.clone());
         }
@@ -234,13 +253,13 @@ impl App {
 
     /// What each of these items is, where an inventory said.
     pub fn classes_of(&self, names: &[String]) -> Vec<Option<String>> {
-        let classes = self.item_classes.lock().unwrap();
+        let classes = self.item_classes.locked();
         names.iter().map(|name| classes.get(name).cloned()).collect()
     }
 
     /// Why the market's search isn't asked for prices for now, when it isn't.
     pub fn searches_off(&self) -> Option<String> {
-        let mut off = self.searches_off.lock().unwrap();
+        let mut off = self.searches_off.locked();
         match &*off {
             Some((until, why)) if Instant::now() < *until => Some(why.clone()),
             _ => {
@@ -252,46 +271,46 @@ impl App {
 
     /// When Steam said it has no market for this item, if that was within the hour.
     pub fn no_market_since(&self, name: &str, now: i64) -> Option<i64> {
-        let at = *self.no_market.lock().unwrap().get(name)?;
+        let at = *self.no_market.locked().get(name)?;
         (now - at < pricing::FRESH_FOR_MS && at <= now).then_some(at)
     }
 
     /// Steam has no market for this item: it isn't asked about again for an hour.
     pub fn note_no_market(&self, name: &str, at: i64) {
-        self.no_market.lock().unwrap().insert(name.to_string(), at);
+        self.no_market.locked().insert(name.to_string(), at);
     }
 
     /// The market's search gave nothing to go by: it isn't asked again for a while.
     pub fn turn_searches_off(&self, how_long: Duration, why: impl Into<String>) {
-        *self.searches_off.lock().unwrap() = Some((Instant::now() + how_long, why.into()));
+        *self.searches_off.locked() = Some((Instant::now() + how_long, why.into()));
     }
 
     // ------------------------------------------------------------ config --
 
     pub fn config(&self) -> Config {
-        self.config.lock().unwrap().clone()
+        self.config.locked().clone()
     }
 
     pub fn settings(&self) -> crate::config::Settings {
-        self.config.lock().unwrap().settings.clone()
+        self.config.locked().settings.clone()
     }
 
     /// Reads from the settings without copying all of them: every account,
     /// every list and every remembered market item. Keep `f` short, since
     /// nothing else can read or change the settings while it runs.
     pub fn with_config<R>(&self, f: impl FnOnce(&Config) -> R) -> R {
-        f(&self.config.lock().unwrap())
+        f(&self.config.locked())
     }
 
     /// Keeps every account's sign-in name out of the log: accounts are named
     /// there by the end of their Steam ID.
     pub fn hide_names(&self) {
-        hide_account_names(&self.config.lock().unwrap());
+        hide_account_names(&self.config.locked());
     }
 
     /// Mutate the config and persist it.
     pub fn update_config<R>(&self, f: impl FnOnce(&mut Config) -> R) -> R {
-        let mut cfg = self.config.lock().unwrap();
+        let mut cfg = self.config.locked();
         let r = f(&mut cfg);
         hide_account_names(&cfg);
         if let Err(e) = cfg.save(&self.data_dir) {
@@ -302,8 +321,7 @@ impl App {
 
     pub fn account(&self, steam_id: &str) -> Result<Account> {
         self.config
-            .lock()
-            .unwrap()
+            .locked()
             .account(steam_id)
             .cloned()
             .ok_or_else(|| anyhow!("unknown account {steam_id}"))
@@ -347,7 +365,7 @@ impl App {
     /// Closes a game's achievements view. Its helper stops, unless the game
     /// is idling (the unlocker counts as idling too).
     pub async fn close_achievements(&self, appid: u32) {
-        self.ach_open.lock().unwrap().remove(&appid);
+        self.ach_open.locked().remove(&appid);
         if !self.idler.anyone_idling(appid) {
             self.helpers.stop(appid).await;
         }
@@ -357,7 +375,7 @@ impl App {
     /// an open view keeps its game running in Steam, with nobody to see it.
     /// The window is told which ones, and opens them again when it comes back.
     pub async fn close_all_achievements(&self) {
-        let open: Vec<u32> = self.ach_open.lock().unwrap().drain().collect();
+        let open: Vec<u32> = self.ach_open.locked().drain().collect();
         if open.is_empty() {
             return;
         }
@@ -375,7 +393,7 @@ impl App {
     /// download is not kept, so the next open tries again.
     pub async fn achievement_percents(&self, appid: u32) -> Arc<HashMap<String, f64>> {
         const FRESH: Duration = Duration::from_secs(60 * 60);
-        if let Some((at, kept)) = self.ach_percents.lock().unwrap().get(&appid) {
+        if let Some((at, kept)) = self.ach_percents.locked().get(&appid) {
             if at.elapsed() < FRESH {
                 return kept.clone();
             }
@@ -383,7 +401,7 @@ impl App {
         match webapi::global_achievement_percentages(&self.http, appid).await {
             Ok(percents) => {
                 let percents = Arc::new(percents);
-                self.ach_percents.lock().unwrap().insert(appid, (Instant::now(), percents.clone()));
+                self.ach_percents.locked().insert(appid, (Instant::now(), percents.clone()));
                 percents
             }
             Err(_) => Arc::default(),
@@ -405,7 +423,7 @@ impl App {
     pub async fn seed_web_session(&self, steam_id: &str, access_token: &str) {
         match WebSession::from_access_token(steam_id, access_token) {
             Ok(ws) => {
-                self.web.lock().unwrap().insert(steam_id.to_string(), Arc::new(ws));
+                self.web.locked().insert(steam_id.to_string(), Arc::new(ws));
                 self.keep_web_token(steam_id, access_token);
                 logbus::debug("web", format!("{}: web session ready ({})", logbus::label(steam_id), good_for(access_token)));
             }
@@ -416,7 +434,7 @@ impl App {
     /// Drops the account's web session, in memory and the one kept for the
     /// next start: a new sign-in replaces it, or Steam no longer takes it.
     pub async fn forget_web_session(&self, steam_id: &str) {
-        let held = self.web.lock().unwrap().remove(steam_id).is_some();
+        let held = self.web.locked().remove(steam_id).is_some();
         let key = secrets::web_token_key(steam_id);
         let kept = secrets::get(&key).is_some();
         secrets::delete(&key);
@@ -428,7 +446,7 @@ impl App {
     /// Drops the account's web session only if it is still the one that
     /// failed: another caller may have made a new one in the meantime.
     fn forget_failed_web_session(&self, steam_id: &str, failed: &WebSession) {
-        let mut web = self.web.lock().unwrap();
+        let mut web = self.web.locked();
         if web.get(steam_id).is_some_and(|ws| ws.access_token == failed.access_token) {
             web.remove(steam_id);
         }
@@ -454,7 +472,7 @@ impl App {
 
     /// The session kept for this account, unless its access token is about to run out.
     fn kept_web_session(&self, steam_id: &str) -> Option<Arc<WebSession>> {
-        let web = self.web.lock().unwrap();
+        let web = self.web.locked();
         web.get(steam_id)
             .filter(|ws| ws.access_token.is_empty() || !jwt::expires_soon(&ws.access_token, WEB_MARGIN_SECS))
             .cloned()
@@ -497,7 +515,7 @@ impl App {
         if let Some(ws) = self.kept_web_session(steam_id) {
             return Ok(ws);
         }
-        let gate = self.web_refresh.lock().unwrap().entry(steam_id.to_string()).or_default().clone();
+        let gate = self.web_refresh.locked().entry(steam_id.to_string()).or_default().clone();
         let _refreshing = gate.lock().await;
         // Another caller may have made it while this one waited.
         if let Some(ws) = self.kept_web_session(steam_id) {
@@ -518,7 +536,7 @@ impl App {
             bail!("This account has no web session. In Accounts, sign in with QR/password or paste a steamLoginSecure cookie.");
         };
         let ws = Arc::new(ws);
-        self.web.lock().unwrap().insert(steam_id.to_string(), ws.clone());
+        self.web.locked().insert(steam_id.to_string(), ws.clone());
         Ok(ws)
     }
 
@@ -526,11 +544,11 @@ impl App {
     async fn new_web_session(&self, steam_id: &str, refresh: &str) -> Result<WebSession> {
         let who = logbus::label(steam_id);
         let print = fingerprint(refresh);
-        if self.refused_sign_ins.lock().unwrap().get(steam_id) == Some(&print) {
+        if self.refused_sign_ins.locked().get(steam_id) == Some(&print) {
             logbus::debug("web", format!("{who}: not asking Steam again: it refused this saved sign-in earlier"));
             bail!("{REFUSED_EARLIER}");
         }
-        if let Some(f) = self.web_failures.lock().unwrap().get(steam_id).filter(|f| f.print == print && f.at.elapsed() < f.wait) {
+        if let Some(f) = self.web_failures.locked().get(steam_id).filter(|f| f.print == print && f.at.elapsed() < f.wait) {
             let ago = f.at.elapsed().as_secs();
             logbus::debug("web", format!("{who}: not asking Steam again yet: the last try failed {ago} s ago"));
             bail!("{}", f.message);
@@ -542,15 +560,14 @@ impl App {
         let ms = started.elapsed().as_millis();
         let failed = |wait: Duration, message: String| {
             self.web_failures
-                .lock()
-                .unwrap()
+                .locked()
                 .insert(steam_id.to_string(), WebFailure { at: Instant::now(), print, wait, message: message.clone() });
             anyhow!(message)
         };
         let token = match minted {
             Ok(Ok(token)) => token,
             Ok(Err(e)) if e.refusal == Refusal::SignIn => {
-                self.refused_sign_ins.lock().unwrap().insert(steam_id.to_string(), print);
+                self.refused_sign_ins.locked().insert(steam_id.to_string(), print);
                 // The Accounts page says so at once.
                 self.emit_accounts();
                 logbus::error("web", format!("{who}: Steam refused the saved sign-in ({e}, after {ms} ms); sign in to this account again"));
@@ -579,7 +596,7 @@ impl App {
                 ));
             }
         };
-        self.web_failures.lock().unwrap().remove(steam_id);
+        self.web_failures.locked().remove(steam_id);
         if jwt::decode(&token).is_none_or(|c| c.sub != steam_id) {
             logbus::warn("web", format!("{who}: Steam's new web session is for a different account"));
             bail!("Steam answered with a web session for a different account");
@@ -592,7 +609,7 @@ impl App {
     /// Whether Steam refused the account's saved sign-in during this run (and
     /// no new one has been saved since).
     pub fn sign_in_refused(&self, steam_id: &str) -> bool {
-        let Some(print) = self.refused_sign_ins.lock().unwrap().get(steam_id).copied() else { return false };
+        let Some(print) = self.refused_sign_ins.locked().get(steam_id).copied() else { return false };
         secrets::get(&secrets::refresh_token_key(steam_id)).is_some_and(|t| fingerprint(&t) == print)
     }
 
@@ -699,7 +716,7 @@ impl App {
     }
 
     fn entries(&self, owned: Vec<OwnedGame>, account: &Account) -> Vec<GameEntry> {
-        Self::to_entries(owned, account, &self.store_names.lock().unwrap())
+        Self::to_entries(owned, account, &self.store_names.locked())
     }
 
     /// Takes in names from Steam's store. Every loaded games list that has one
@@ -710,10 +727,10 @@ impl App {
         if found.is_empty() {
             return Vec::new();
         }
-        self.store_names.lock().unwrap().extend(found.iter().map(|(id, name)| (*id, name.clone())));
+        self.store_names.locked().extend(found.iter().map(|(id, name)| (*id, name.clone())));
         let mut changed = Vec::new();
         {
-            let mut games = self.games.lock().unwrap();
+            let mut games = self.games.locked();
             for (steam_id, list) in games.iter_mut() {
                 let mut any = false;
                 for g in list.iter_mut().filter(|g| Self::unnamed(&g.name, g.appid)) {
@@ -767,7 +784,7 @@ impl App {
         } else {
             // Without a notice to the window: this list is on its way there.
             self.adopt_names(&known);
-            self.games.lock().unwrap().get(steam_id).cloned().unwrap_or(entries)
+            self.games.locked().get(steam_id).cloned().unwrap_or(entries)
         };
         let ask: Vec<u32> = ids.into_iter().filter(|id| !known.contains_key(id)).collect();
         if ask.is_empty() {
@@ -776,7 +793,7 @@ impl App {
         {
             // One lookup per account at a time, and not one after another
             // while Steam can't be reached.
-            let mut naming = self.naming.lock().unwrap();
+            let mut naming = self.naming.locked();
             if naming.get(steam_id).is_some_and(|since| since.elapsed() < ASK_FOR_NAMES_EVERY) {
                 return entries;
             }
@@ -796,24 +813,23 @@ impl App {
     }
 
     pub fn cached_games(&self, steam_id: &str) -> Option<Vec<GameEntry>> {
-        if let Some(g) = self.games.lock().unwrap().get(steam_id) {
+        if let Some(g) = self.games.locked().get(steam_id) {
             return Some(g.clone());
         }
         let text = std::fs::read_to_string(self.games_file(steam_id)).ok()?;
         let owned: Vec<OwnedGame> = serde_json::from_str(&text).ok()?;
         let account = self.account(steam_id).ok()?;
         let entries = self.entries(owned, &account);
-        self.games.lock().unwrap().insert(steam_id.to_string(), entries.clone());
+        self.games.locked().insert(steam_id.to_string(), entries.clone());
         Some(entries)
     }
 
     pub fn game_name(&self, steam_id: &str, appid: u32) -> String {
         self.games
-            .lock()
-            .unwrap()
+            .locked()
             .get(steam_id)
             .and_then(|l| l.iter().find(|g| g.appid == appid).map(|g| g.name.clone()))
-            .or_else(|| self.store_names.lock().unwrap().get(&appid).cloned())
+            .or_else(|| self.store_names.locked().get(&appid).cloned())
             .unwrap_or_else(|| Self::placeholder(appid))
     }
 
@@ -879,7 +895,7 @@ impl App {
         // aren't installed: keep the ones the store gave earlier.
         let mut owned = owned;
         {
-            let store = self.store_names.lock().unwrap();
+            let store = self.store_names.locked();
             for g in owned.iter_mut().filter(|g| Self::unnamed(&g.name, g.appid)) {
                 if let Some(name) = store.get(&g.appid) {
                     g.name = name.clone();
@@ -890,7 +906,7 @@ impl App {
             let _ = std::fs::write(self.games_file(steam_id), text);
         }
         let entries = self.entries(owned, &account);
-        self.games.lock().unwrap().insert(steam_id.to_string(), entries.clone());
+        self.games.locked().insert(steam_id.to_string(), entries.clone());
         Ok(self.name_the_unnamed(steam_id, entries).await)
     }
 
@@ -902,7 +918,7 @@ impl App {
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
         let entries = self.entries(owned, &account);
-        self.games.lock().unwrap().insert(steam_id.to_string(), entries);
+        self.games.locked().insert(steam_id.to_string(), entries);
     }
 
     /// Steam keeps the avatar of each account that has signed in on this PC.
@@ -1033,6 +1049,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn buying_counts_as_market_work_also_between_two_asks() {
+        let sid = "76561197960265010";
+        let (app, dir) = app_with("buying", sid);
+        assert!(!app.market_at_work());
+        {
+            // While a purchase, an order or an offer is on its way to Steam.
+            let _job = app.market_job();
+            assert!(app.market_at_work());
+        }
+        assert!(!app.market_at_work());
+        // Steam waits for it to be confirmed: the next ask comes in a few
+        // seconds, and until then nothing is to cut the wait short. In 2.5
+        // an update could install itself in between.
+        app.waits_to_confirm(Duration::from_secs(30));
+        assert!(app.market_at_work());
+        app.waits_to_confirm(Duration::ZERO);
+        assert!(!app.market_at_work(), "and no longer once the wait is over");
+        clean(sid, dir);
+    }
+
+    #[test]
+    fn a_fault_while_data_is_held_doesnt_break_every_later_use_of_it() {
+        let sid = "76561197960265009";
+        let (app, dir) = app_with("fault", sid);
+        // Something goes wrong in the middle of work on the kept prices
+        // (and on the settings)...
+        let prices = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.with_prices(|_| panic!("a fault"))));
+        let config = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.update_config(|_| panic!("a fault"))));
+        // ...and neither is lost to the rest of the app for it. 2.5 failed
+        // again at every later use, until it was started anew.
+        let after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let bytes = app.with_prices(|list| list.to_bytes());
+            app.update_config(|c| c.settings.check_updates = false);
+            (bytes.len(), app.settings().check_updates)
+        }));
+        assert!(prices.is_err() && config.is_err(), "the faults themselves are faults");
+        assert!(matches!(after, Ok((_, false))), "the prices and the settings are still there to use");
+        clean(sid, dir);
+    }
+
     #[tokio::test]
     async fn the_web_session_carries_over_a_restart_without_asking_steam() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -1072,12 +1129,12 @@ mod tests {
         assert!(!e.contains("Sign in"), "{e}");
         assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
         assert_eq!(secrets::get(&secrets::web_token_key(sid)), None, "the run-out session is gone");
-        assert!(app.refused_sign_ins.lock().unwrap().is_empty(), "trouble is not a refusal");
+        assert!(app.refused_sign_ins.locked().is_empty(), "trouble is not a refusal");
         // Asked again at once (another page): the same answer, without a new try.
-        let tried_at = app.web_failures.lock().unwrap().get(sid).map(|f| f.at).expect("the failure is kept");
+        let tried_at = app.web_failures.locked().get(sid).map(|f| f.at).expect("the failure is kept");
         let again = app.web_session(sid).await.err().expect("an error").to_string();
         assert_eq!(again, e);
-        assert_eq!(app.web_failures.lock().unwrap().get(sid).map(|f| f.at), Some(tried_at), "Steam was asked again");
+        assert_eq!(app.web_failures.locked().get(sid).map(|f| f.at), Some(tried_at), "Steam was asked again");
         // A session for another account is never used either.
         secrets::set(&secrets::web_token_key(sid), &token("76561197960265999", 20 * 3600, "web")).unwrap();
         assert!(app.web_session(sid).await.is_err());
@@ -1093,7 +1150,7 @@ mod tests {
         let refresh = token(sid, 200 * 86_400, "refresh");
         secrets::set(&secrets::refresh_token_key(sid), &refresh).unwrap();
         // As if Steam had refused this saved sign-in a moment ago.
-        app.refused_sign_ins.lock().unwrap().insert(sid.into(), fingerprint(&refresh));
+        app.refused_sign_ins.locked().insert(sid.into(), fingerprint(&refresh));
         let started = Instant::now();
         let e = app.web_session(sid).await.err().expect("an error").to_string();
         assert!(e.contains("refused this account's saved sign-in earlier"), "{e}");

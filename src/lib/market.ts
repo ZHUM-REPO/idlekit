@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { readInTurn } from "./again";
 import { api, on } from "./api";
 import { US_DOLLAR_WALLET } from "./format";
 import { useApp } from "./store";
@@ -29,6 +30,8 @@ export interface MarketData {
   /** By item, all in the wallet's currency. */
   prices: Record<string, PriceInfo>;
   wallet: Wallet;
+  /** Steam has said which currency the wallet is in. Until then `wallet` is a US-dollar one, and no amount is to be written out as if it were known. */
+  walletKnown: boolean;
   /** Loaded by itself already, while IdleKit runs. A load that failed is
    *  tried again the next time the Market opens for this account. */
   loadedByItself: boolean;
@@ -48,6 +51,7 @@ const NOTHING_YET: MarketData = {
   listingsLoading: false,
   prices: {},
   wallet: US_DOLLAR_WALLET,
+  walletKnown: false,
   loadedByItself: false,
   autoPriced: null,
   recheck: null,
@@ -76,7 +80,8 @@ interface MarketStore {
   priceByItself(steamId: string, items: InvItem[], names: string[], checking: boolean, first?: string[]): void;
   /** Cancel was pressed: the automatic checks under way don't go on by themselves. */
   holdAutoPricing(): void;
-  priced(steamId: string, wallet: Wallet, items: PriceInfo[]): void;
+  /** `known`: Steam has said which currency the wallet is in (not a wallet that is only assumed). */
+  priced(steamId: string, wallet: Wallet, known: boolean, items: PriceInfo[]): void;
 }
 
 export const useMarketStore = create<MarketStore>((set, get) => {
@@ -85,17 +90,21 @@ export const useMarketStore = create<MarketStore>((set, get) => {
     set((s) => ({ byAccount: { ...s.byAccount, [steamId]: { ...(s.byAccount[steamId] ?? NOTHING_YET), ...part } } }));
   return {
     byAccount: {},
-    async loadInventory(steamId) {
-      if (data(steamId).itemsLoading) return;
-      change(steamId, { itemsLoading: true });
-      const items = await useApp.getState().run(null, () => api.inventory(steamId));
-      change(steamId, items ? { items, itemsLoading: false } : { itemsLoading: false });
+    // Read one at a time, and once more when asked for again meanwhile (see
+    // readInTurn): after listing or removing, never left as read before it.
+    loadInventory(steamId) {
+      return readInTurn(`market.items|${steamId}`, async () => {
+        change(steamId, { itemsLoading: true });
+        const items = await useApp.getState().run(null, () => api.inventory(steamId));
+        change(steamId, items ? { items, itemsLoading: false } : { itemsLoading: false });
+      });
     },
-    async loadListings(steamId) {
-      if (data(steamId).listingsLoading) return;
-      change(steamId, { listingsLoading: true });
-      const listings = await useApp.getState().run(null, () => api.listings(steamId));
-      change(steamId, listings ? { listings, listingsLoading: false } : { listingsLoading: false });
+    loadListings(steamId) {
+      return readInTurn(`market.listings|${steamId}`, async () => {
+        change(steamId, { listingsLoading: true });
+        const listings = await useApp.getState().run(null, () => api.listings(steamId));
+        change(steamId, listings ? { listings, listingsLoading: false } : { listingsLoading: false });
+      });
     },
     loadByItself(steamId) {
       const d = data(steamId);
@@ -120,7 +129,7 @@ export const useMarketStore = create<MarketStore>((set, get) => {
       }
       const r = await useApp.getState().run(null, () => api.prices(steamId, names, again, first));
       // Each price came on its own already; this is all of them, as they ended.
-      if (r) get().priced(steamId, r.wallet, r.items);
+      if (r) get().priced(steamId, r.wallet, r.walletKnown, r.items);
     },
     priceByItself(steamId, items, names, checking, first = []) {
       const d = data(steamId);
@@ -145,8 +154,10 @@ export const useMarketStore = create<MarketStore>((set, get) => {
         ),
       }));
     },
-    priced(steamId, wallet, items) {
+    priced(steamId, wallet, known, items) {
       const d = data(steamId);
+      // A wallet that is only assumed changes nothing about the one the page has, or about its not having one.
+      if (!known) wallet = d.wallet;
       // Prices in another currency than the wallet's are of no use: a wallet
       // in a new currency starts over.
       const prices = d.wallet.currency === wallet.currency ? { ...d.prices } : {};
@@ -155,13 +166,13 @@ export const useMarketStore = create<MarketStore>((set, get) => {
         // An older answer, arriving late, doesn't replace a newer one.
         if (item.currency === wallet.currency && !(had && had.checkedAt > item.checkedAt)) prices[item.marketHashName] = item;
       }
-      change(steamId, { wallet, prices });
+      change(steamId, { wallet, walletKnown: known || d.walletKnown, prices });
     },
   };
 });
 
 // Prices come one by one while a check goes on.
-void on("market://prices", (u) => useMarketStore.getState().priced(u.steamId, u.wallet, u.items));
+void on("market://prices", (u) => useMarketStore.getState().priced(u.steamId, u.wallet, u.walletKnown, u.items));
 
 /** An account's market data, as kept. */
 export function useMarket(steamId: string): MarketData {

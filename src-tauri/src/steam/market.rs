@@ -65,6 +65,21 @@ pub struct SellOutcome {
     pub ok: bool,
     pub needs_confirmation: bool,
     pub message: String,
+    /// No telling whether it was listed: no answer came, or none of the
+    /// market's own. Not to be called "not listed".
+    pub unsure: bool,
+}
+
+impl SellOutcome {
+    /// An item that wasn't listed, and why.
+    pub fn refused(asset_id: &str, message: String) -> Self {
+        SellOutcome { asset_id: asset_id.to_string(), ok: false, needs_confirmation: false, message, unsure: false }
+    }
+
+    /// An item whose listing went out and got no answer that says how it went.
+    fn unanswered(asset_id: &str, why: String) -> Self {
+        SellOutcome { asset_id: asset_id.to_string(), ok: false, needs_confirmation: false, message: format!("{why}. {MAYBE_LISTED}"), unsure: true }
+    }
 }
 
 // ----------------------------------------------------------------- fees ---
@@ -173,15 +188,20 @@ impl Wallet {
     /// What a buyer pays for the seller to receive this much: Steam's fee
     /// (a share with a minimum, plus a base) and the game's fee (a share,
     /// at least 1), each rounded down, the way Steam's sell dialog does it.
+    /// Where the sum is more than 32 bits hold, the most they hold.
     pub fn buyer_pays(&self, seller_receives: u32) -> u32 {
+        u32::try_from(self.pays(seller_receives)).unwrap_or(u32::MAX)
+    }
+
+    /// The same, in full: near the top of 32 bits the fees add up past it.
+    fn pays(&self, seller_receives: u32) -> u64 {
         if seller_receives == 0 {
             return 0;
         }
         let amount = seller_receives as f64;
-        let steam_fee = ((amount * self.steam_percent).max(self.steam_minimum as f64) + self.fee_base as f64).floor() as u32;
-        let publisher_fee =
-            if self.publisher_percent > 0.0 { (amount * self.publisher_percent).max(1.0).floor() as u32 } else { 0 };
-        seller_receives + steam_fee + publisher_fee
+        let steam_fee = ((amount * self.steam_percent).max(self.steam_minimum as f64) + self.fee_base as f64).floor() as u64;
+        let publisher_fee = if self.publisher_percent > 0.0 { (amount * self.publisher_percent).max(1.0).floor() as u64 } else { 0 };
+        seller_receives as u64 + steam_fee + publisher_fee
     }
 
     /// Largest amount the seller can receive so the buyer pays at most `buyer_price`.
@@ -190,8 +210,8 @@ impl Wallet {
             return 0;
         }
         let rate = 1.0 + self.steam_percent + self.publisher_percent;
-        let mut s = ((buyer_price.saturating_sub(self.fee_base) as f64) / rate).floor() as u32 + 2;
-        while s > 0 && self.buyer_pays(s) > buyer_price {
+        let mut s = (((buyer_price.saturating_sub(self.fee_base) as f64) / rate).floor() as u32).saturating_add(2);
+        while s > 0 && self.pays(s) > buyer_price as u64 {
             s -= 1;
         }
         s
@@ -205,7 +225,7 @@ impl Wallet {
     /// A price step: at least one increment, and a whole number of them.
     fn step(&self, cents: u32) -> u32 {
         let inc = self.increment.max(1);
-        cents.max(1).div_ceil(inc) * inc
+        cents.max(1).div_ceil(inc).saturating_mul(inc)
     }
 }
 
@@ -221,11 +241,11 @@ pub fn suggest_price(
     let floor = wallet.lowest_price();
     let base = match strategy {
         "matchLowest" => lowest_sell,
-        "aboveHighestBuy" => highest_buy.map(|b| b + wallet.step(undercut)),
+        "aboveHighestBuy" => highest_buy.map(|b| b.saturating_add(wallet.step(undercut))),
         _ => lowest_sell.map(|l| if undercut == 0 { l } else { l.saturating_sub(wallet.step(undercut)) }),
     }
     .or(lowest_sell)
-    .or_else(|| highest_buy.map(|b| b + wallet.step(1)))?;
+    .or_else(|| highest_buy.map(|b| b.saturating_add(wallet.step(1))))?;
     let mut p = base.max(floor);
     if min_cents > 0 {
         p = p.max(min_cents);
@@ -236,7 +256,7 @@ pub fn suggest_price(
     // Never undercut below what a buyer is already offering.
     if let Some(b) = highest_buy {
         if strategy != "aboveHighestBuy" && p <= b {
-            p = b + wallet.step(1);
+            p = b.saturating_add(wallet.step(1));
         }
     }
     Some(p.max(floor))
@@ -482,13 +502,13 @@ pub async fn order_book_by_id(ws: &WebSession, item_nameid: u64, currency: u32) 
     })
 }
 
-/// A currency as the log names it: its three letters, for the ones Steam's
-/// wallets come in.
+/// A currency as the log names it: its three letters, by the numbers Valve
+/// gives its currencies (Steamworks, "Supported Currencies").
 pub fn currency_code(currency: u32) -> String {
-    const CODES: [&str; 42] = [
+    const CODES: [&str; 48] = [
         "", "USD", "GBP", "EUR", "CHF", "RUB", "PLN", "BRL", "JPY", "NOK", "IDR", "MYR", "PHP", "SGD", "THB", "VND", "KRW",
-        "TRY", "UAH", "MXN", "CAD", "AUD", "NZD", "CNY", "INR", "CLP", "PEN", "COP", "ZAR", "HKD", "TWD", "SAR", "AED", "",
-        "ARS", "ILS", "", "KZT", "KWD", "QAR", "CRC", "UYU",
+        "TRY", "UAH", "MXN", "CAD", "AUD", "NZD", "CNY", "INR", "CLP", "PEN", "COP", "ZAR", "HKD", "TWD", "SAR", "AED", "SEK",
+        "ARS", "ILS", "BYN", "KZT", "KWD", "QAR", "CRC", "UYU", "BGN", "HRK", "CZK", "DKK", "HUF", "RON",
     ];
     match CODES.get(currency as usize) {
         Some(code) if !code.is_empty() => code.to_string(),
@@ -589,7 +609,15 @@ fn search_url(what: &SearchFor, currency: u32, start: usize) -> String {
 /// A price as Steam writes it out ("$0.05", "0,05€", "0.19 SR", "¥ 6",
 /// "1.234,50 TL", "5,--€"), in minor units. The last "." or "," with one or
 /// two digits after it is the decimal mark; any other separates thousands.
+/// `None` for a price beyond what the fee arithmetic works with (32 bits):
+/// [`money_minor`] reads those too, for showing.
 pub fn money_cents(text: &str) -> Option<u32> {
+    money_minor(text).and_then(|n| u32::try_from(n).ok())
+}
+
+/// A price as Steam writes it out, in minor units, however large: in dong a
+/// dear item costs more minor units than 32 bits hold.
+pub fn money_minor(text: &str) -> Option<u64> {
     let first = text.find(|c: char| c.is_ascii_digit())?;
     let last = text.rfind(|c: char| c.is_ascii_digit())?;
     let number = &text[first..=last];
@@ -607,7 +635,7 @@ pub fn money_cents(text: &str) -> Option<u32> {
         1 => part.parse::<u64>().ok()? * 10,
         _ => part.parse().ok()?,
     };
-    u32::try_from(units.checked_mul(100)?.checked_add(hundredths)?).ok()
+    units.checked_mul(100)?.checked_add(hundredths)
 }
 
 /// Reads an answer of the market's search. Each result has the item's
@@ -630,12 +658,13 @@ pub fn parse_search(text: &str) -> Result<SearchPage> {
             let hash_name = r.get("strHash")?.as_str()?.to_string();
             let currency = r.get("eCurrency")?.as_u64().filter(|c| (1..=1000).contains(c))? as u32;
             let fee = |name: &str| r.get(name).and_then(Value::as_u64).unwrap_or(0);
-            let fees = fee("unSteamFee") + fee("unPublisherFee");
+            // Numbers too large to be fees count as fees that don't fit any price.
+            let fees = fee("unSteamFee").saturating_add(fee("unPublisherFee"));
             let lowest_sell = r
                 .get("strMinSellSubtotal")
                 .and_then(Value::as_str)
                 .and_then(money_cents)
-                .filter(|&price| fees > 0 && fees < price as u64 && fees * 25 >= price as u64);
+                .filter(|&price| fees > 0 && fees < price as u64 && fees.saturating_mul(25) >= price as u64);
             let sell_listings = r.get("cSellOrders").and_then(Value::as_u64).map_or(0, |n| n.min(u32::MAX as u64) as u32);
             Some(Found { hash_name, currency, lowest_sell, sell_listings })
         })
@@ -661,7 +690,7 @@ pub async fn sell(ws: &WebSession, asset_id: &str, seller_cents: u32) -> Result<
 /// Lists one item of any game: `app` and `context` say which inventory the
 /// asset is in (753/6 for cards and the like, 730/2 for Counter-Strike 2).
 pub async fn sell_asset(ws: &WebSession, app: u32, context: &str, asset_id: &str, seller_cents: u32) -> Result<SellOutcome> {
-    let resp = ws
+    let sent = ws
         .client
         .post(community_url("/market/sellitem/"))
         .header("Referer", format!("https://steamcommunity.com/profiles/{}/inventory/", ws.steam_id))
@@ -675,9 +704,34 @@ pub async fn sell_asset(ws: &WebSession, app: u32, context: &str, asset_id: &str
             ("price", &seller_cents.to_string()),
         ])
         .logged()
-        .await?;
+        .await;
+    let resp = match sent {
+        Ok(resp) => resp,
+        Err(e) => {
+            let e = anyhow::Error::new(e);
+            // It went out and nothing came back: listed or not, there is no telling.
+            return match super::community::unanswered(&e) {
+                Some(why) => Ok(SellOutcome::unanswered(asset_id, format!("No answer came from Steam: {why}"))),
+                None => Err(e),
+            };
+        }
+    };
     let status = resp.status();
-    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    let text = resp.text().await.unwrap_or_default();
+    Ok(parse_sold(asset_id, status, &text))
+}
+
+/// Said of an item whose listing got no answer that tells how it went.
+const MAYBE_LISTED: &str = "It may be listed all the same: look at your listings before listing it again";
+
+/// Reads Steam's answer to listing an item.
+pub fn parse_sold(asset_id: &str, status: reqwest::StatusCode, text: &str) -> SellOutcome {
+    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    if !v.is_object() && !status.is_client_error() {
+        // Not the market's answer (a gateway's error page, an "OK" with a
+        // page in it): it says nothing about whether the item was listed.
+        return SellOutcome::unanswered(asset_id, format!("Steam's market gave no answer of its own (HTTP {})", status.as_u16()));
+    }
     let ok = v.get("success").and_then(Value::as_bool).unwrap_or(false);
     let needs_confirmation = v.get("requires_confirmation").and_then(Value::as_i64).unwrap_or(0) == 1
         || v.get("needs_mobile_confirmation").and_then(Value::as_bool).unwrap_or(false)
@@ -687,7 +741,7 @@ pub async fn sell_asset(ws: &WebSession, app: u32, context: &str, asset_id: &str
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| if ok { String::new() } else { format!("HTTP {status}") });
-    Ok(SellOutcome { asset_id: asset_id.to_string(), ok, needs_confirmation, message })
+    SellOutcome { asset_id: asset_id.to_string(), ok, needs_confirmation, message, unsure: false }
 }
 
 pub fn parse_listings_html(html: &str) -> Vec<Listing> {
@@ -785,6 +839,55 @@ pub async fn remove_listing(ws: &WebSession, listing_id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_price_is_suggested_without_running_over_at_the_largest_offers() {
+        // An offer at the top of 32 bits: 2.5 added a step to it and ran over
+        // (in the released build that came out as a price of next to nothing).
+        let w = Wallet::standard(15, true);
+        for strategy in ["aboveHighestBuy", "undercutLowest", "matchLowest"] {
+            for (lowest, highest) in [(None, Some(u32::MAX)), (Some(u32::MAX), Some(u32::MAX)), (Some(u32::MAX - 50), Some(u32::MAX - 60)), (None, Some(u32::MAX - 99))] {
+                let p = suggest_price(&w, lowest, highest, strategy, 100, 0, 0).unwrap_or_else(|| panic!("{strategy} {lowest:?} {highest:?}"));
+                assert!(p >= highest.unwrap() - 100, "{strategy} {lowest:?} {highest:?}: {p}");
+            }
+        }
+        assert_eq!(Wallet { increment: u32::MAX, ..Wallet::default() }.step(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn the_fee_arithmetic_holds_at_the_largest_prices() {
+        // A price near the top of 32 bits: 2.5 added the fees up past it.
+        for wallet in [Wallet::default(), Wallet::standard(15, true), Wallet { steam_percent: 0.0, publisher_percent: 0.0, steam_minimum: 1, ..Wallet::default() }] {
+            for b in [u32::MAX, u32::MAX - 1, u32::MAX - 2, 4_000_000_000, 3_999_999_999] {
+                let s = wallet.seller_receives(b);
+                assert!(s > 0 && s <= b, "b={b} s={s} {wallet:?}");
+                assert!(wallet.buyer_pays(s) <= b, "b={b} s={s} {wallet:?}");
+                assert!(s == u32::MAX || wallet.pays(s + 1) > b as u64, "not the most at b={b} {wallet:?}");
+            }
+            // What a buyer would pay is never less than what the seller gets, however large.
+            assert_eq!(wallet.buyer_pays(u32::MAX), u32::MAX);
+        }
+    }
+
+    #[test]
+    fn answers_to_listing_an_item_are_told_apart() {
+        use reqwest::StatusCode;
+        let listed = parse_sold("9", StatusCode::OK, r#"{"success":true,"requires_confirmation":1,"needs_mobile_confirmation":true}"#);
+        assert_eq!((listed.ok, listed.needs_confirmation, listed.message.as_str(), listed.asset_id.as_str()), (true, true, "", "9"));
+        let no = parse_sold("9", StatusCode::BAD_REQUEST, r#"{"success":false,"message":"You already have a listing for this item pending confirmation."}"#);
+        assert_eq!((no.ok, no.message.as_str()), (false, "You already have a listing for this item pending confirmation."));
+        assert_eq!(parse_sold("9", StatusCode::BAD_REQUEST, "").message, "HTTP 400 Bad Request");
+        // Not the market's answer: 2.5 called these "not listed" with "HTTP 502
+        // Bad Gateway", though the item may well be listed.
+        for (status, text) in [(StatusCode::BAD_GATEWAY, "<html>502 Bad Gateway</html>"), (StatusCode::OK, "<html>"), (StatusCode::GATEWAY_TIMEOUT, "")] {
+            let o = parse_sold("9", status, text);
+            assert!(!o.ok && o.unsure && o.message.contains("It may be listed all the same"), "{status}: {}", o.message);
+        }
+        assert!(![&listed, &no].iter().any(|o| o.unsure));
+        // A refusal the market wrote stays a refusal, whatever the status.
+        let refused = parse_sold("9", StatusCode::BAD_GATEWAY, r#"{"success":false,"message":"There was a problem listing your item. Refresh the page and try again."}"#);
+        assert_eq!((refused.unsure, refused.message.as_str()), (false, "There was a problem listing your item. Refresh the page and try again."));
+    }
 
     #[test]
     fn fee_math_roundtrips() {
@@ -1055,9 +1158,23 @@ mod tests {
         assert_eq!(currency_code(3), "EUR");
         assert_eq!(currency_code(31), "SAR");
         assert_eq!(currency_code(41), "UYU");
+        // Numbered by Valve too, if not (yet) wallets: 2.5 had no names for
+        // them, and its window called an amount in one of them dollars.
+        assert_eq!([33, 36, 42, 43, 44, 45, 46, 47].map(currency_code), ["SEK", "BYN", "BGN", "HRK", "CZK", "DKK", "HUF", "RON"]);
         // Steam has none with these numbers.
-        for unknown in [0, 33, 36, 42, 999] {
+        for unknown in [0, 48, 999] {
             assert_eq!(currency_code(unknown), format!("currency {unknown}"));
         }
+    }
+
+    #[test]
+    fn fees_too_large_to_be_fees_give_no_price() {
+        // Until 2.5 the two were added up and overflowed.
+        let text = r#"{"data":{"total_count":1,"results":[{"strHash":"440-DEMOMAN","eCurrency":1,
+            "unSteamFee":18446744073709551615,"unPublisherFee":1,"strMinSellSubtotal":"$0.09","cSellOrders":12}]}}"#;
+        let page = parse_search(text).unwrap();
+        assert_eq!((page.found.len(), page.found[0].lowest_sell, page.found[0].sell_listings), (1, None, 12));
+        let text = text.replace("18446744073709551615", "1000000000000000000");
+        assert_eq!(parse_search(&text).unwrap().found[0].lowest_sell, None, "fees times 25 overflowed as well");
     }
 }

@@ -6,25 +6,38 @@
 //
 //   useKept  - until IdleKit closes: search text and other passing choices
 //   useView  - across restarts too, saved with the settings: filters, sort, tabs
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { useApp } from "./store";
 import type { ViewSettings } from "./types";
 
 const kept = new Map<string, unknown>();
 
-/** Like useState, but the value is there again the next time the page is opened, until IdleKit closes. */
+/**
+ * Like useState, but the value is there again the next time the page is opened, until IdleKit closes.
+ * A key that changes while the page stays open (one per account, say) brings what was kept under the
+ * new key: never what the last one held.
+ */
 export function useKept<T>(key: string, initial: T): [T, (next: T | ((prev: T) => T)) => void] {
-  const [value, setValue] = useState<T>(() => (kept.has(key) ? (kept.get(key) as T) : initial));
+  const first = useRef(initial);
+  first.current = initial;
+  const [held, setHeld] = useState<{ key: string; value: T }>(() => ({ key, value: kept.has(key) ? (kept.get(key) as T) : initial }));
+  let now = held;
+  if (held.key !== key) {
+    now = { key, value: kept.has(key) ? (kept.get(key) as T) : initial };
+    setHeld(now);
+  }
   const set = useCallback(
-    (next: T | ((prev: T) => T)) =>
-      setValue((prev) => {
-        const value = typeof next === "function" ? (next as (prev: T) => T)(prev) : next;
-        kept.set(key, value);
-        return value;
-      }),
+    (next: T | ((prev: T) => T)) => {
+      // Kept at once, from what is kept now: an answer that arrives after the page was left, or for
+      // a key no longer shown, is still there the next time, and doesn't show under another key.
+      const before = kept.has(key) ? (kept.get(key) as T) : first.current;
+      const value = typeof next === "function" ? (next as (prev: T) => T)(before) : next;
+      kept.set(key, value);
+      setHeld((prev) => (prev.key === key ? { key, value } : prev));
+    },
     [key],
   );
-  return [value, set];
+  return [now.value, set];
 }
 
 /** What each saved choice may be; the first is what a page starts with. */

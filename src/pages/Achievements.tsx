@@ -19,7 +19,7 @@ import {
   inputClass,
 } from "../components/ui";
 import { api, errorText, on } from "../lib/api";
-import { dateText, until } from "../lib/format";
+import { dateText, typedNumber, until } from "../lib/format";
 import { HiddenNotice } from "../components/HiddenNotice";
 import { useAppIds, useHiding } from "../lib/hidden";
 import { useNow } from "../lib/hooks";
@@ -61,7 +61,12 @@ export function AchievementsPage() {
           ]}
         />
       </div>
-      {tab === "manager" ? <Manager account={account} /> : <Unlocker account={account} running={!!unlock?.running} />}
+      {/* Each account starts afresh: nothing read or opened for one account is shown under another. */}
+      {tab === "manager" ? (
+        <Manager key={account.steamId} account={account} />
+      ) : (
+        <Unlocker key={account.steamId} account={account} running={!!unlock?.running} />
+      )}
     </div>
   );
 }
@@ -527,10 +532,14 @@ function StatsTable({
   if (stats.length === 0) {
     return <Empty title="No stats to show" body="This game has no stats, or Steam's local stats file for it wasn't found." />;
   }
-  const changed = Object.entries(edits).filter(([name, v]) => {
+  // What is typed counts once it is a number of the stat's kind; anything else is pointed out and never sent.
+  const typed = (s: StatItem, v: string) => typedNumber(v, s.kind === "int" ? 0 : 6, true);
+  const entries = Object.entries(edits).flatMap(([name, v]) => {
     const s = stats.find((x) => x.name === name);
-    return s && v.trim() !== "" && Number(v) !== s.value;
+    return s && v.trim() !== "" ? [{ name, stat: s, value: typed(s, v) }] : [];
   });
+  const invalid = entries.filter((e) => e.value === null);
+  const changed = entries.filter((e): e is { name: string; stat: StatItem; value: number } => e.value !== null && e.value !== e.stat.value);
   return (
     <div className="pb-16">
       <div className="overflow-x-auto rounded-xl border border-line bg-panel">
@@ -566,10 +575,13 @@ function StatsTable({
                     ) : (
                       <input
                         aria-label={`Value for ${s.displayName}`}
+                        aria-invalid={v.trim() !== "" && typed(s, v) === null}
+                        title={v.trim() !== "" && typed(s, v) === null ? (s.kind === "int" ? "A whole number goes here" : "A number goes here") : undefined}
                         value={v}
                         inputMode="decimal"
                         onChange={(e) => setEdits((x) => ({ ...x, [s.name]: e.target.value }))}
                         className={cx(inputClass, "num w-32 text-right")}
+                        style={v.trim() !== "" && typed(s, v) === null ? { borderColor: "var(--color-bad)" } : undefined}
                       />
                     )}
                   </td>
@@ -579,10 +591,20 @@ function StatsTable({
           </tbody>
         </table>
       </div>
-      {changed.length > 0 && (
+      {(changed.length > 0 || invalid.length > 0) && (
         <div className="sticky bottom-4 mt-4 flex items-center gap-3 rounded-xl border border-line-strong bg-panel px-4 py-3 shadow-2xl">
           <span className="text-[13px]">
-            <span className="num">{changed.length}</span> stat(s) changed
+            {changed.length > 0 && (
+              <>
+                <span className="num">{changed.length}</span> stat(s) changed
+              </>
+            )}
+            {invalid.length > 0 && (
+              <span className="text-bad">
+                {changed.length > 0 ? ". " : ""}
+                {invalid.length === 1 ? `What is typed for ${invalid[0].stat.displayName} isn't a ${invalid[0].stat.kind === "int" ? "whole " : ""}number` : `${invalid.length} values aren't numbers`}
+              </span>
+            )}
           </span>
           <div className="ml-auto flex gap-2">
             <Button variant="ghost" onClick={() => setEdits({})}>
@@ -591,12 +613,10 @@ function StatsTable({
             <Button
               variant="primary"
               busy={busy}
+              disabled={invalid.length > 0 || changed.length === 0}
               onClick={async () => {
                 setBusy(true);
-                const payload = changed.map(([name, value]) => {
-                  const s = stats.find((x) => x.name === name)!;
-                  return { name, type: s.kind === "int" ? "int" : "float", value: Number(value) };
-                });
+                const payload = changed.map(({ name, stat, value }) => ({ name, type: stat.kind === "int" ? "int" : "float", value }));
                 const r = await run(null, () => api.achSetStats(account.steamId, appid, payload));
                 if (r) {
                   const failed = Object.values(r.results).filter((ok) => !ok).length;

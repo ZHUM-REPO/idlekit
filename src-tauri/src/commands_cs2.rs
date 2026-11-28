@@ -28,6 +28,17 @@ fn told(e: anyhow::Error) -> String {
     }
 }
 
+/// How long a purchase that waits to be confirmed counts as under way after
+/// an ask: the window asks again every three seconds, and an ask may take
+/// a while to be answered.
+const WAIT_BETWEEN_ASKS: Duration = Duration::from_secs(45);
+
+/// What the window is told when a purchase, an order or an offer went out
+/// and nothing came back: done or not, there is no telling from here.
+fn no_answer(why: &str) -> String {
+    format!("No answer came from Steam: {why}")
+}
+
 /// An amount in words: "SAR 86.07".
 fn amount(minor: u64, currency: u32) -> String {
     format!("{} {}.{:02}", currency_code(currency), minor / 100, minor % 100)
@@ -185,9 +196,9 @@ pub async fn cs2_book(app: State<'_, App>, steam_id: String, hash_name: String) 
             format!(
                 "Order book of {hash_name}: {} for sale from {}, {} wanted up to {}",
                 d.sell_count,
-                d.lowest_sell.map_or("no price".into(), |p| amount(p as u64, d.currency)),
+                d.lowest_sell.map_or("no price".into(), |p| amount(p, d.currency)),
                 d.buy_count,
-                d.highest_buy.map_or("no price".into(), |p| amount(p as u64, d.currency)),
+                d.highest_buy.map_or("no price".into(), |p| amount(p, d.currency)),
             ),
         ),
         None => logbus::debug("cs2", format!("Order book of {hash_name}: Steam has no market for it")),
@@ -274,6 +285,8 @@ pub async fn cs2_buy_listing(app: State<'_, App>, steam_id: String, listing: ToB
     if listing.price == 0 || listing.fee == 0 {
         return Err("This listing has no price to buy it at".into());
     }
+    // Market work, for as long as it is on its way: nothing cuts it short.
+    let _job = app.market_job();
     let ws = app.web_session(&steam_id).await.map_err(anyhow_err)?;
     let fail = |e: anyhow::Error, doing: &str| {
         app.web_failed(&steam_id, &ws, &e);
@@ -298,13 +311,30 @@ pub async fn cs2_buy_listing(app: State<'_, App>, steam_id: String, listing: ToB
         None => logbus::info("cs2", format!("Buying {what} for {price}")),
         Some(_) => logbus::debug("cs2", format!("Buying {what}: asking Steam whether it has been confirmed")),
     }
-    let bought = cs2::buy_listing(&ws, &listing, &buyer, confirmation.as_deref()).await.map_err(|e| fail(e, "Steam wasn't reached, or didn't answer; check the inventory before trying again"))?;
-    if bought.ok {
+    let bought = match cs2::buy_listing(&ws, &listing, &buyer, confirmation.as_deref()).await {
+        Ok(bought) => bought,
+        Err(e) => match community::unanswered(&e) {
+            // It went out and nothing came back: bought or not, there is no telling.
+            Some(why) => Bought { unsure: true, message: no_answer(&why), ..Default::default() },
+            None => return Err(fail(e, "not bought")),
+        },
+    };
+    if bought.unsure {
+        match &confirmation {
+            None => logbus::warn(
+                "cs2",
+                format!("Buying {what}: {}. It may have gone through all the same: look at the inventory and the wallet before buying it again", bought.message),
+            ),
+            Some(_) => logbus::warn("cs2", format!("Buying {what}: asking Steam whether it has been confirmed: {}", bought.message)),
+        }
+    } else if bought.ok {
         logbus::info(
             "cs2",
             format!("Bought {what} for {price}{}", bought.balance.map(|b| format!("; the wallet now has {}", amount(b, buyer.currency))).unwrap_or_default()),
         );
     } else if bought.needs_confirmation {
+        // The window asks again in a few seconds: under way until then.
+        app.waits_to_confirm(WAIT_BETWEEN_ASKS);
         let how = if buyer.confirmation == 1 { "by e-mail" } else { "in the Steam mobile app" };
         match &confirmation {
             None => logbus::info("cs2", format!("Buying {what}: Steam waits for it to be confirmed {how}")),
@@ -331,6 +361,7 @@ pub async fn cs2_buy_order(
     if hash_name.trim().is_empty() {
         return Err("Which item the order is for is missing".into());
     }
+    let _job = app.market_job();
     let ws = app.web_session(&steam_id).await.map_err(anyhow_err)?;
     let what = format!("{quantity} × {hash_name}");
     let fail = |e: anyhow::Error, doing: &str| {
@@ -362,12 +393,22 @@ pub async fn cs2_buy_order(
         None => logbus::info("cs2", format!("Placing a buy order for {what} at {price}")),
         Some(_) => logbus::debug("cs2", format!("Buy order for {what}: asking Steam whether it has been confirmed")),
     }
-    let placed = cs2::create_buy_order(&ws, &hash_name, price_each, quantity, &buyer, &wallet, confirmation.as_deref())
-        .await
-        .map_err(|e| fail(e, "Steam wasn't reached, or didn't answer; look at My orders before trying again"))?;
-    if placed.ok {
+    let placed = match cs2::create_buy_order(&ws, &hash_name, price_each, quantity, &buyer, &wallet, confirmation.as_deref()).await {
+        Ok(placed) => placed,
+        Err(e) => match community::unanswered(&e) {
+            Some(why) => Bought { unsure: true, message: no_answer(&why), ..Default::default() },
+            None => return Err(fail(e, "not placed")),
+        },
+    };
+    if placed.unsure {
+        match &confirmation {
+            None => logbus::warn("cs2", format!("Buy order for {what}: {}. It may have been placed all the same: look at My orders before placing it again", placed.message)),
+            Some(_) => logbus::warn("cs2", format!("Buy order for {what}: asking Steam whether it has been confirmed: {}", placed.message)),
+        }
+    } else if placed.ok {
         logbus::info("cs2", format!("Buy order placed for {what} at {price}{}", placed.order_id.as_deref().map(|id| format!(" (order {})", short(id))).unwrap_or_default()));
     } else if placed.needs_confirmation {
+        app.waits_to_confirm(WAIT_BETWEEN_ASKS);
         let how = if buyer.confirmation == 1 { "by e-mail" } else { "in the Steam mobile app" };
         match &confirmation {
             None => logbus::info("cs2", format!("Buy order for {what}: Steam waits for it to be confirmed {how}")),
@@ -472,7 +513,7 @@ pub async fn cs2_sell(app: State<'_, App>, steam_id: String, items: Vec<Cs2Sell>
         let seller = wallet.seller_receives(item.buyer_cents);
         if seller == 0 {
             logbus::warn("cs2", format!("{}: {} is too low a price to list at", item.hash_name, amount(item.buyer_cents as u64, wallet.currency)));
-            out.push(SellOutcome { asset_id: item.asset_id.clone(), ok: false, needs_confirmation: false, message: "The price is too low to list at".into() });
+            out.push(SellOutcome::refused(&item.asset_id, "The price is too low to list at".into()));
             continue;
         }
         progress("sell", done, total, format!("Listing {}", item.hash_name));
@@ -480,7 +521,7 @@ pub async fn cs2_sell(app: State<'_, App>, steam_id: String, items: Vec<Cs2Sell>
         let r = market::sell_asset(&ws, cs2::APP, cs2::CONTEXT, &item.asset_id, seller).await.unwrap_or_else(|e| {
             ended = community::session_ended(&e);
             app.web_failed(&steam_id, &ws, &e);
-            SellOutcome { asset_id: item.asset_id.clone(), ok: false, needs_confirmation: false, message: format!("{e:#}") }
+            SellOutcome::refused(&item.asset_id, format!("{e:#}"))
         });
         if r.ok {
             to_confirm += r.needs_confirmation as usize;
@@ -494,6 +535,8 @@ pub async fn cs2_sell(app: State<'_, App>, steam_id: String, items: Vec<Cs2Sell>
                     if r.needs_confirmation { ", to confirm in the Steam mobile app" } else { "" }
                 ),
             );
+        } else if r.unsure {
+            logbus::warn("cs2", format!("{}: no telling whether it was listed. {}", item.hash_name, r.message));
         } else {
             logbus::warn("cs2", format!("{}: not listed. {}", item.hash_name, r.message));
         }
@@ -507,13 +550,15 @@ pub async fn cs2_sell(app: State<'_, App>, steam_id: String, items: Vec<Cs2Sell>
         }
     }
     progress("sell", total, total, "Done");
+    let unsure = out.iter().filter(|o| o.unsure).count();
     logbus::info(
         "cs2",
         format!(
-            "Listed {} of {total} CS2 item(s) in {} s{}",
+            "Listed {} of {total} CS2 item(s) in {} s{}{}",
             out.iter().filter(|o| o.ok).count(),
             started.elapsed().as_secs(),
-            if to_confirm > 0 { format!("; {to_confirm} to confirm in the Steam mobile app") } else { String::new() }
+            if to_confirm > 0 { format!("; {to_confirm} to confirm in the Steam mobile app") } else { String::new() },
+            if unsure > 0 { format!("; {unsure} got no answer and may be listed all the same") } else { String::new() }
         ),
     );
     Ok(out)
@@ -590,15 +635,25 @@ pub async fn trade_send(
     }
     let partner = link.steam_id();
     let what = format!("to {}: {} item(s) for {} item(s)", player(&partner), give.len(), receive.len());
+    let _job = app.market_job();
     let ws = app.web_session(&steam_id).await.map_err(anyhow_err)?;
     logbus::info("trade", format!("Sending a trade offer {what}"));
-    let sent = trade::send(&ws, &link, &give, &receive, &message).await.map_err(|e| {
-        app.web_failed(&steam_id, &ws, &e);
-        let why = told(e);
-        logbus::warn("trade", format!("Trade offer {what}: Steam wasn't reached, or didn't answer ({why}); look at the sent offers before trying again"));
-        why
-    })?;
-    if sent.ok {
+    let sent = match trade::send(&ws, &link, &give, &receive, &message).await {
+        Ok(sent) => sent,
+        Err(e) => match community::unanswered(&e) {
+            // It went out and nothing came back: sent or not, there is no telling.
+            Some(why) => TradeOutcome { unsure: true, message: no_answer(&why), ..Default::default() },
+            None => {
+                app.web_failed(&steam_id, &ws, &e);
+                let why = told(e);
+                logbus::warn("trade", format!("Trade offer {what}: not sent: {why}"));
+                return Err(why);
+            }
+        },
+    };
+    if sent.unsure {
+        logbus::warn("trade", format!("Trade offer {what}: {}. It may have been sent all the same: look at the sent offers before sending it again", sent.message));
+    } else if sent.ok {
         logbus::info(
             "trade",
             format!(
@@ -615,16 +670,25 @@ pub async fn trade_send(
 
 #[tauri::command]
 pub async fn trade_accept(app: State<'_, App>, steam_id: String, offer_id: String, partner: String) -> CmdResult<TradeOutcome> {
+    let _job = app.market_job();
     let ws = app.web_session(&steam_id).await.map_err(anyhow_err)?;
     let what = format!("offer {} from {}", short(&offer_id), player(&partner));
     logbus::info("trade", format!("Accepting {what}"));
-    let done = trade::accept(&ws, &offer_id, &partner).await.map_err(|e| {
-        app.web_failed(&steam_id, &ws, &e);
-        let why = told(e);
-        logbus::warn("trade", format!("Accepting {what}: Steam wasn't reached, or didn't answer ({why}); look at the offer before trying again"));
-        why
-    })?;
-    if done.ok {
+    let done = match trade::accept(&ws, &offer_id, &partner).await {
+        Ok(done) => done,
+        Err(e) => match community::unanswered(&e) {
+            Some(why) => TradeOutcome { unsure: true, message: no_answer(&why), ..Default::default() },
+            None => {
+                app.web_failed(&steam_id, &ws, &e);
+                let why = told(e);
+                logbus::warn("trade", format!("Accepting {what}: not accepted: {why}"));
+                return Err(why);
+            }
+        },
+    };
+    if done.unsure {
+        logbus::warn("trade", format!("Accepting {what}: {}. It may have been accepted all the same: look at the offers before accepting it again", done.message));
+    } else if done.ok {
         logbus::info(
             "trade",
             format!("Accepted {what}{}", if done.needs_confirmation { if done.by_email { "; to confirm by e-mail" } else { "; to confirm in the Steam mobile app" } } else { "" }),

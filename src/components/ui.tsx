@@ -172,7 +172,11 @@ export function NumberInput({
         step={step}
         onChange={(e) => {
           const v = Number(e.target.value);
-          if (!Number.isNaN(v)) onChange(v);
+          if (Number.isNaN(v)) return;
+          // A box that steps in whole numbers holds a whole number: the app keeps such a setting as one, and a
+          // decimal sent for it is refused along with every other setting in the same save. Never above the most allowed.
+          const whole = Number.isInteger(step ?? 1) ? Math.round(v) : v;
+          onChange(max === undefined ? whole : Math.min(max, whole));
         }}
         className={cx(inputClass, "num w-20 text-right", className)}
       />

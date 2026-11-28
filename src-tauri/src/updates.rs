@@ -2,6 +2,7 @@
 //! are published. It looks there for a newer version, downloads the installer,
 //! checks its signature against the public key in the app's configuration, and
 //! hands over to it. Builds made any other way have nowhere to look and say so.
+use crate::sync::Locked;
 use crate::state::App;
 use crate::{desktop, logbus};
 use serde::Serialize;
@@ -129,8 +130,8 @@ fn activity(app: &App) -> Activity {
         idling: app.idler.all().iter().map(|account| account.games.len()).sum(),
         farming: app.farming.all().iter().any(|f| f.running),
         unlocking: app.unlocker.all().iter().any(|u| u.running),
-        market: app.market_busy.load(std::sync::atomic::Ordering::SeqCst) > 0,
-        achievements: !app.ach_open.lock().unwrap().is_empty(),
+        market: app.market_at_work(),
+        achievements: !app.ach_open.locked().is_empty(),
         signing_in: app.auth.in_progress(),
     }
 }
@@ -192,7 +193,7 @@ fn releases_page(endpoint: &Url) -> Option<String> {
 
 pub fn snapshot(app: &App, handle: &AppHandle) -> UpdateState {
     let endpoints = endpoints(handle);
-    let mut state = app.updates.state.lock().unwrap().clone();
+    let mut state = app.updates.state.locked().clone();
     state.configured = !endpoints.is_empty();
     state.current = shown(&handle.package_info().version.to_string());
     state.releases_url = endpoints.first().and_then(releases_page);
@@ -225,7 +226,7 @@ fn next_look(failures_in_a_row: u32) -> Duration {
 
 /// Says once why an automatic install is waiting, not at every look.
 fn say_waiting(app: &App, text: String, warn: bool) {
-    let mut said = app.updates.waiting_said.lock().unwrap();
+    let mut said = app.updates.waiting_said.locked();
     if *said == text {
         return;
     }
@@ -247,7 +248,7 @@ async fn install_by_itself(app: &App, handle: &AppHandle, starting: bool) {
         return;
     }
     let version = {
-        let state = app.updates.state.lock().unwrap();
+        let state = app.updates.state.locked();
         if state.phase != Phase::Idle {
             return;
         }
@@ -256,7 +257,7 @@ async fn install_by_itself(app: &App, handle: &AppHandle, starting: bool) {
             None => return,
         }
     };
-    if *app.updates.auto_tries.lock().unwrap() >= AUTO_TRIES {
+    if *app.updates.auto_tries.locked() >= AUTO_TRIES {
         return;
     }
     if tried_lately(read_attempt(app).as_ref(), &version, chrono::Utc::now().timestamp()) {
@@ -271,7 +272,7 @@ async fn install_by_itself(app: &App, handle: &AppHandle, starting: bool) {
         say_waiting(app, format!("IdleKit {version} will be installed by itself once nothing is running ({what})"), false);
         return;
     }
-    *app.updates.auto_tries.lock().unwrap() += 1;
+    *app.updates.auto_tries.locked() += 1;
     logbus::info("update", format!("Installing IdleKit {version} by itself: nothing is running"));
     // The window comes back the way it was: open if it is open now, in the
     // tray if not. While starting, what counts is how this run was started.
@@ -371,7 +372,7 @@ async fn look(app: &App, handle: &AppHandle, quiet: bool, timeout: Duration) -> 
         return (snapshot(app, handle), false);
     }
     {
-        let mut state = app.updates.state.lock().unwrap();
+        let mut state = app.updates.state.locked();
         if state.phase != Phase::Idle {
             drop(state);
             return (snapshot(app, handle), false);
@@ -396,7 +397,7 @@ async fn look(app: &App, handle: &AppHandle, quiet: bool, timeout: Duration) -> 
 
     let failed = found.is_err();
     {
-        let mut state = app.updates.state.lock().unwrap();
+        let mut state = app.updates.state.locked();
         state.phase = Phase::Idle;
         let current = shown(&handle.package_info().version.to_string());
         // A look that worked answers an earlier "couldn't check".
@@ -412,7 +413,7 @@ async fn look(app: &App, handle: &AppHandle, quiet: bool, timeout: Duration) -> 
                     logbus::info("update", format!("IdleKit {version} is available; this is {current}"));
                 }
                 state.available = Some(Available { version, notes: update.body.clone().unwrap_or_default() });
-                *app.updates.found.lock().unwrap() = Some(update);
+                *app.updates.found.locked() = Some(update);
             }
             Ok(None) => {
                 state.checked_at = Some(chrono::Utc::now().timestamp_millis());
@@ -423,7 +424,7 @@ async fn look(app: &App, handle: &AppHandle, quiet: bool, timeout: Duration) -> 
                     logbus::info("update", line);
                 }
                 state.available = None;
-                *app.updates.found.lock().unwrap() = None;
+                *app.updates.found.locked() = None;
             }
             Err(e) => {
                 let why = explain(&e);
@@ -450,11 +451,11 @@ pub async fn install(app: &App, handle: &AppHandle) -> Result<(), String> {
 /// `by_itself` is set for an automatic install, and says whether the window
 /// was open: the restarted app shows its window only if it was.
 async fn install_with(app: &App, handle: &AppHandle, by_itself: Option<bool>) -> Result<(), String> {
-    let Some(mut update) = app.updates.found.lock().unwrap().clone() else {
+    let Some(mut update) = app.updates.found.locked().clone() else {
         return Err("Check for updates first".into());
     };
     {
-        let mut state = app.updates.state.lock().unwrap();
+        let mut state = app.updates.state.locked();
         if state.phase != Phase::Idle {
             return Err("An update is already being installed".into());
         }
@@ -471,7 +472,7 @@ async fn install_with(app: &App, handle: &AppHandle, by_itself: Option<bool>) ->
         Err(e) => {
             let mut text = format!("Couldn't install the update: {}", explain(&e));
             // Getting as far as the install step means everything was stopped to free the files.
-            if app.updates.state.lock().unwrap().phase == Phase::Installing {
+            if app.updates.state.locked().phase == Phase::Installing {
                 text.push_str(". Idling, card farming and unlocking were stopped for it and need starting again");
             }
             text
@@ -481,7 +482,7 @@ async fn install_with(app: &App, handle: &AppHandle, by_itself: Option<bool>) ->
     let _ = std::fs::remove_file(app.data_dir.join(ATTEMPT_FILE));
     logbus::error("update", failure.clone());
     {
-        let mut state = app.updates.state.lock().unwrap();
+        let mut state = app.updates.state.locked();
         state.phase = Phase::Idle;
         state.error = Some(failure.clone());
     }
@@ -503,7 +504,7 @@ async fn download_and_hand_over(
         .download(
             |chunk, total| {
                 {
-                    let mut state = app.updates.state.lock().unwrap();
+                    let mut state = app.updates.state.locked();
                     state.downloaded += chunk as u64;
                     state.total = total;
                 }
@@ -526,7 +527,7 @@ async fn download_and_hand_over(
         ),
     );
 
-    app.updates.state.lock().unwrap().phase = Phase::Installing;
+    app.updates.state.locked().phase = Phase::Installing;
     publish(app, handle);
     logbus::info("update", format!("Installing IdleKit {}", shown(&update.version)));
 

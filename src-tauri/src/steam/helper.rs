@@ -1,5 +1,6 @@
 //! Starts and talks to `steam-helper` processes (one per game) for the
 //! local-Steam-client mode. Protocol: JSON lines over stdin/stdout.
+use crate::sync::Locked;
 use crate::logbus;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -39,12 +40,12 @@ impl HelperProc {
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending.locked().insert(id, tx);
         let line = format!("{}\n", json!({ "id": id, "cmd": cmd, "args": args }));
         {
             let mut stdin = self.stdin.lock().await;
             if let Err(e) = stdin.write_all(line.as_bytes()).await {
-                self.pending.lock().unwrap().remove(&id);
+                self.pending.locked().remove(&id);
                 bail!("could not talk to helper: {e}");
             }
             let _ = stdin.flush().await;
@@ -54,7 +55,7 @@ impl HelperProc {
             Ok(Ok(Err(msg))) => Err(anyhow!(msg)),
             Ok(Err(_)) => Err(anyhow!("helper for app {} exited", self.appid)),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
+                self.pending.locked().remove(&id);
                 Err(anyhow!("helper for app {} timed out on '{cmd}'", self.appid))
             }
         }
@@ -114,23 +115,23 @@ impl Default for HelperManager {
 
 impl HelperManager {
     pub fn add_lib_dir(&self, dir: PathBuf) {
-        let mut dirs = self.lib_dirs.lock().unwrap();
+        let mut dirs = self.lib_dirs.locked();
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
     }
 
     pub fn helper_path(&self) -> PathBuf {
-        self.exe.lock().unwrap().clone()
+        self.exe.locked().clone()
     }
 
     /// Called with (appid, unexpected) whenever a helper process exits.
     pub fn set_on_exit(&self, hook: ExitHook) {
-        *self.on_exit.lock().unwrap() = Some(hook);
+        *self.on_exit.locked() = Some(hook);
     }
 
     pub fn get(&self, appid: u32) -> Option<Arc<HelperProc>> {
-        self.procs.lock().unwrap().get(&appid).filter(|p| p.alive()).cloned()
+        self.procs.locked().get(&appid).filter(|p| p.alive()).cloned()
     }
 
     /// Return the running helper for `appid`, starting one if needed.
@@ -139,7 +140,7 @@ impl HelperManager {
             if let Some(p) = self.get(appid) {
                 return Ok(p);
             }
-            let claimed = self.starting.lock().unwrap().insert(appid);
+            let claimed = self.starting.locked().insert(appid);
             if claimed {
                 break;
             }
@@ -147,7 +148,7 @@ impl HelperManager {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         let result = self.spawn(appid).await;
-        self.starting.lock().unwrap().remove(&appid);
+        self.starting.locked().remove(&appid);
         result
     }
 
@@ -169,7 +170,7 @@ impl HelperManager {
         if let Some(dir) = exe.parent() {
             cmd.current_dir(dir);
         }
-        let dirs = self.lib_dirs.lock().unwrap().clone();
+        let dirs = self.lib_dirs.locked().clone();
         let var = if cfg!(windows) {
             "PATH"
         } else if cfg!(target_os = "macos") {
@@ -209,7 +210,7 @@ impl HelperManager {
 
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
         let reader_proc = proc.clone();
-        let hook = self.on_exit.lock().unwrap().clone();
+        let hook = self.on_exit.locked().clone();
         tokio::spawn(async move {
             let mut ready_tx = Some(ready_tx);
             let mut lines = BufReader::new(stdout).lines();
@@ -240,7 +241,7 @@ impl HelperManager {
                     continue;
                 }
                 if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                    if let Some(tx) = reader_proc.pending.lock().unwrap().remove(&id) {
+                    if let Some(tx) = reader_proc.pending.locked().remove(&id) {
                         let ok = msg.get("ok").and_then(Value::as_bool).unwrap_or(false);
                         let _ = tx.send(if ok {
                             Ok(msg.get("data").cloned().unwrap_or(Value::Null))
@@ -255,7 +256,7 @@ impl HelperManager {
                 }
             }
             reader_proc.alive.store(false, Ordering::SeqCst);
-            for (_, tx) in reader_proc.pending.lock().unwrap().drain() {
+            for (_, tx) in reader_proc.pending.locked().drain() {
                 let _ = tx.send(Err("helper exited".into()));
             }
             let status = match reader_proc.child.lock().await.as_mut() {
@@ -288,7 +289,7 @@ impl HelperManager {
 
         match tokio::time::timeout(Duration::from_secs(25), ready_rx).await {
             Ok(Ok(Ok(()))) => {
-                self.procs.lock().unwrap().insert(appid, proc.clone());
+                self.procs.locked().insert(appid, proc.clone());
                 Ok(proc)
             }
             Ok(Ok(Err(msg))) => {
@@ -303,14 +304,14 @@ impl HelperManager {
     }
 
     pub async fn stop(&self, appid: u32) {
-        let proc = self.procs.lock().unwrap().remove(&appid);
+        let proc = self.procs.locked().remove(&appid);
         if let Some(p) = proc {
             p.shutdown().await;
         }
     }
 
     pub async fn stop_all(&self) {
-        let all: Vec<Arc<HelperProc>> = self.procs.lock().unwrap().drain().map(|(_, p)| p).collect();
+        let all: Vec<Arc<HelperProc>> = self.procs.locked().drain().map(|(_, p)| p).collect();
         let futs = all.iter().map(|p| p.shutdown());
         futures_util::future::join_all(futs).await;
     }

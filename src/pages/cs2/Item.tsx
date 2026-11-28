@@ -66,11 +66,14 @@ function Ladder({ title, levels, more, currency, empty }: { title: string; level
 }
 
 function Summary({ depth, loading, error }: { depth: Cs2Depth | null | undefined; loading: boolean; error: string | null }) {
-  if (error) return <Callout tone="bad">The order book couldn't be read: {error}</Callout>;
-  if (depth === undefined) return <div className="text-[13px] text-muted">{loading ? "Reading the order book…" : ""}</div>;
+  if (depth === undefined) {
+    if (error) return <Callout tone="bad">The order book couldn't be read: {error}</Callout>;
+    return <div className="text-[13px] text-muted">{loading ? "Reading the order book…" : ""}</div>;
+  }
   if (depth === null) return <Callout>Steam has no market for this item right now.</Callout>;
   return (
     <div className="flex flex-wrap gap-x-8 gap-y-2 text-[13px]">
+      {error && <div className="w-full text-[12px] text-bad">The order book couldn't be read again just now ({error}). This is how it stood before.</div>}
       <div>
         <span className="num text-[15px] font-semibold">{depth.sellCount.toLocaleString()}</span> <span className="text-muted">for sale</span>
         {depth.lowestSell !== null && (
@@ -162,12 +165,18 @@ export function ItemView({ steamId, item, onBack }: { steamId: string; item: Ope
   // What is looked at now, for an answer that arrives after it changed.
   const latestKey = useRef(pageKey);
   latestKey.current = pageKey;
+  // The pages after the first follow from it: read again (a refresh, a purchase), it has moved on
+  // and they no longer line up with it.
   useEffect(() => {
     setMore([]);
     setMoreError(null);
-  }, [pageKey]);
+  }, [pageKey, first.data]);
   const pages = useMemo(() => (first.data ? [first.data, ...more] : []), [first.data, more]);
-  const listings = useMemo(() => pages.flatMap((p) => p.listings), [pages]);
+  // The market moves between two pages being read: a listing that slid onto the next one shows once.
+  const listings = useMemo(() => {
+    const seen = new Set<string>();
+    return pages.flatMap((p) => p.listings).filter((l) => !seen.has(l.listingId) && seen.add(l.listingId));
+  }, [pages]);
   const lastPage = pages[pages.length - 1];
 
   // The kind in view: the one picked, else the cheapest listing's. It stays
@@ -218,7 +227,8 @@ export function ItemView({ steamId, item, onBack }: { steamId: string; item: Ope
     setLoadingMore(true);
     const key = pageKey;
     try {
-      const page = await api.cs2Item(steamId, item.id, picked, listings.length);
+      // From where Steam's last answer ended, whatever of it could be shown.
+      const page = await api.cs2Item(steamId, item.id, picked, lastPage.start + lastPage.received);
       // Only if the same listings are still looked at.
       if (key === latestKey.current) {
         setMore((m) => [...m, page]);
@@ -334,7 +344,7 @@ export function ItemView({ steamId, item, onBack }: { steamId: string; item: Ope
         )
       ) : (
         <div className="mt-5">
-          {first.error ? (
+          {first.error && !first.data ? (
             <Callout tone="bad">
               <div className="font-medium">The listings couldn't be read</div>
               <div className="mt-1">{first.error}</div>
@@ -371,8 +381,9 @@ export function ItemView({ steamId, item, onBack }: { steamId: string; item: Ope
                   </tbody>
                 </table>
               </div>
+              {first.error && <div className="mt-2 text-[13px] text-bad">The listings couldn't be read again just now ({first.error}). These are the ones read before.</div>}
               {moreError && <div className="mt-2 text-[13px] text-bad">More listings couldn't be read: {moreError}</div>}
-              {lastPage?.more && listings.length < first.data.total && (
+              {lastPage?.more && lastPage.received > 0 && (
                 <div className="mt-3 flex justify-center">
                   <Button busy={loadingMore} onClick={() => void loadMore()}>
                     Show more listings

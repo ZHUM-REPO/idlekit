@@ -3,6 +3,7 @@
 // between visits: the filters Steam lists, the CS2 inventory, the account's
 // listings and buy orders, its trade offers and its wallet.
 import { create } from "zustand";
+import { readInTurn } from "./again";
 import { api } from "./api";
 import { useApp } from "./store";
 import type { Cs2Buyer, Cs2Facet, Cs2Item, Cs2Mine, Cs2Query, TradeOffers } from "./types";
@@ -296,9 +297,12 @@ interface Cs2Store {
   facetsFailed: string | null;
   byAccount: Record<string, Cs2Data>;
   loadFacets(steamId: string): Promise<void>;
+  /** Read (again): after a change, or when asked to refresh. Asked for while a read is on its way, it is read once more after it. */
   loadInventory(steamId: string): Promise<void>;
   loadMine(steamId: string): Promise<void>;
   loadOffers(steamId: string): Promise<void>;
+  /** For a tab that opens: read what isn't there yet and isn't on its way. Never a second read of what is being read. */
+  need(steamId: string, what: "inventory" | "mine" | "offers"): void;
   /** The wallet, read again: before a purchase and after one. Answers null when it can't be read. */
   loadBuyer(steamId: string, quiet?: boolean): Promise<Cs2Buyer | null>;
   setBuyerBalance(steamId: string, balance: number): void;
@@ -323,23 +327,36 @@ export const useCs2Store = create<Cs2Store>((set, get) => {
         set({ facetsLoading: false, facetsFailed: String(e) });
       }
     },
-    async loadInventory(steamId) {
-      if (data(steamId).inventoryLoading) return;
-      change(steamId, { inventoryLoading: true });
-      const inventory = await useApp.getState().run(null, () => api.cs2Inventory(steamId));
-      change(steamId, inventory ? { inventory, inventoryLoading: false } : { inventoryLoading: false });
+    // Each of these is read one at a time, and once more when it was asked
+    // for again meanwhile (see readInTurn): after a change, never left as it
+    // was read before the change.
+    loadInventory(steamId) {
+      return readInTurn(`cs2.inventory|${steamId}`, async () => {
+        change(steamId, { inventoryLoading: true });
+        const inventory = await useApp.getState().run(null, () => api.cs2Inventory(steamId));
+        change(steamId, inventory ? { inventory, inventoryLoading: false } : { inventoryLoading: false });
+      });
     },
-    async loadMine(steamId) {
-      if (data(steamId).mineLoading) return;
-      change(steamId, { mineLoading: true });
-      const mine = await useApp.getState().run(null, () => api.cs2Mine(steamId));
-      change(steamId, mine ? { mine, mineLoading: false } : { mineLoading: false });
+    loadMine(steamId) {
+      return readInTurn(`cs2.mine|${steamId}`, async () => {
+        change(steamId, { mineLoading: true });
+        const mine = await useApp.getState().run(null, () => api.cs2Mine(steamId));
+        change(steamId, mine ? { mine, mineLoading: false } : { mineLoading: false });
+      });
     },
-    async loadOffers(steamId) {
-      if (data(steamId).offersLoading) return;
-      change(steamId, { offersLoading: true });
-      const offers = await useApp.getState().run(null, () => api.tradeOffers(steamId));
-      change(steamId, offers ? { offers, offersLoading: false } : { offersLoading: false });
+    loadOffers(steamId) {
+      return readInTurn(`cs2.offers|${steamId}`, async () => {
+        change(steamId, { offersLoading: true });
+        const offers = await useApp.getState().run(null, () => api.tradeOffers(steamId));
+        change(steamId, offers ? { offers, offersLoading: false } : { offersLoading: false });
+      });
+    },
+    need(steamId, what) {
+      // The store as it is now, not as the tab last saw it: a tab that opens twice in a row asks once.
+      const d = data(steamId);
+      if (what === "inventory" && !d.inventory && !d.inventoryLoading) void get().loadInventory(steamId);
+      if (what === "mine" && !d.mine && !d.mineLoading) void get().loadMine(steamId);
+      if (what === "offers" && !d.offers && !d.offersLoading) void get().loadOffers(steamId);
     },
     async loadBuyer(steamId, quiet = false) {
       try {

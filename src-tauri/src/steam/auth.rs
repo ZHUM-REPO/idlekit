@@ -1,6 +1,7 @@
 //! Interactive sign-in: QR code (via Steam's HTTPS auth API) and
 //! username/password + Steam Guard (via a CM connection, using steam-vent).
 //! Both produce a long-lived refresh token, stored with `secrets`.
+use crate::sync::Locked;
 use super::{cm, jwt, webapi};
 use crate::{logbus, secrets};
 use anyhow::Result;
@@ -132,11 +133,11 @@ impl AuthSessions {
     /// Whether a sign-in is under way: a QR code on screen, or a password
     /// sign-in waiting for its Steam Guard code.
     pub fn in_progress(&self) -> bool {
-        !self.map.lock().unwrap().is_empty()
+        !self.map.locked().is_empty()
     }
 
     pub fn cancel(&self, session_id: &str) {
-        if let Some(ctl) = self.map.lock().unwrap().remove(session_id) {
+        if let Some(ctl) = self.map.locked().remove(session_id) {
             ctl.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -144,8 +145,7 @@ impl AuthSessions {
     pub async fn submit_code(&self, session_id: &str, code: &str) -> Result<()> {
         let tx = self
             .map
-            .lock()
-            .unwrap()
+            .locked()
             .get(session_id)
             .and_then(|c| c.code_tx.clone())
             .ok_or_else(|| anyhow::anyhow!("This sign-in is no longer waiting for a code"))?;
@@ -162,14 +162,14 @@ impl AuthSessions {
         F: FnOnce(SignedIn) -> futures_util::future::BoxFuture<'static, Result<()>> + Send + 'static,
     {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.map.lock().unwrap().insert(
+        self.map.locked().insert(
             session_id.clone(),
             Ctl { code_tx: None, cancelled: cancelled.clone() },
         );
         let me = self.clone();
         tokio::spawn(async move {
             let result = qr_flow(&http, &session_id, &cancelled).await;
-            me.map.lock().unwrap().remove(&session_id);
+            me.map.locked().remove(&session_id);
             match result {
                 Ok(Some(done)) => {
                     let sid = done.steam_id.clone();
@@ -202,7 +202,7 @@ impl AuthSessions {
     {
         let (code_tx, code_rx) = tokio::io::duplex(256);
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.map.lock().unwrap().insert(
+        self.map.locked().insert(
             session_id.clone(),
             Ctl {
                 code_tx: Some(Arc::new(tokio::sync::Mutex::new(code_tx))),
@@ -234,7 +234,7 @@ impl AuthSessions {
             };
             // Give the user up to 10 minutes to find their code.
             let result = tokio::time::timeout(Duration::from_secs(600), attempt).await;
-            me.map.lock().unwrap().remove(&session_id);
+            me.map.locked().remove(&session_id);
             if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }

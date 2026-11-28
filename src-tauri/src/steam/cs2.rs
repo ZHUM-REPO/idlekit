@@ -10,7 +10,7 @@
 //! account gets (buying, buy orders, the wallet, the account's own listings)
 //! is read as Steam's page code handles it, and hasn't been tried on Steam.
 use super::community::{self, community_url, SessionEnded, WebSession};
-use super::market::{self, money_cents, Wallet};
+use super::market::{self, Wallet};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -56,6 +56,12 @@ fn whole(v: Option<&Value>) -> Option<u64> {
 
 fn count(v: Option<&Value>) -> u32 {
     whole(v).map_or(0, |n| n.min(u32::MAX as u64) as u32)
+}
+
+/// An amount of money in minor units. Never cut to 32 bits: in dong a dear
+/// item costs more than those hold, and a price shown must be the price.
+fn money(v: Option<&Value>) -> u64 {
+    whole(v).unwrap_or(0)
 }
 
 /// A number with a fraction, written either way.
@@ -236,7 +242,7 @@ pub struct Hit {
     pub listings: u32,
     pub currency: u32,
     /// The cheapest listing as the buyer pays it, in minor units.
-    pub price: Option<u32>,
+    pub price: Option<u64>,
     /// The same, as Steam writes it out.
     pub price_text: String,
 }
@@ -246,6 +252,9 @@ pub struct Hit {
 pub struct Hits {
     pub total: usize,
     pub start: usize,
+    /// How many results Steam sent in this answer, whether or not each
+    /// could be read: the next answer is asked for from after them.
+    pub received: usize,
     pub results: Vec<Hit>,
     /// Whether descriptions were searched as asked: false when Steam gave
     /// that search no answer and only names were searched.
@@ -261,6 +270,7 @@ pub fn parse_hits(text_: &str) -> Result<Option<Hits>> {
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("Steam's search answer isn't in the expected form"))?;
     let grouping = whole(data.get("grouping")).unwrap_or(0) == 1;
+    let received = results.len();
     let results: Vec<Hit> = results
         .iter()
         .filter_map(|r| {
@@ -284,7 +294,7 @@ pub fn parse_hits(text_: &str) -> Result<Option<Hits>> {
                 grouped,
                 listings: count(r.get("cSellOrders")),
                 currency: count(r.get("eCurrency")),
-                price: money_cents(&price_text).filter(|&p| p > 0),
+                price: market::money_minor(&price_text).filter(|&p| p > 0),
                 price_text,
             })
         })
@@ -292,6 +302,7 @@ pub fn parse_hits(text_: &str) -> Result<Option<Hits>> {
     Ok(Some(Hits {
         total: whole(data.get("total_count")).map_or(results.len(), |n| n as usize),
         start: whole(data.get("start")).unwrap_or(0) as usize,
+        received,
         results,
         in_descriptions: false,
     }))
@@ -384,11 +395,11 @@ pub struct ListingRow {
     pub name: String,
     pub color: String,
     /// What the seller gets.
-    pub price: u32,
+    pub price: u64,
     /// Steam's and the game's fees on top.
-    pub fee: u32,
+    pub fee: u64,
     /// What the buyer pays: the two together.
-    pub total: u32,
+    pub total: u64,
     pub currency: u32,
     pub price_text: String,
     /// Wear, 0 (new) to 1.
@@ -423,6 +434,10 @@ pub struct ItemPage {
     pub total: usize,
     pub start: usize,
     pub more: bool,
+    /// How many listings Steam sent in this answer. The next one starts after
+    /// them, whatever of them could be read: counting the ones shown instead
+    /// would ask for the last of them again.
+    pub received: usize,
     pub listings: Vec<ListingRow>,
     pub facets: Vec<TagCount>,
 }
@@ -456,7 +471,7 @@ fn parse_listing(l: &Value) -> Option<ListingRow> {
     let listing_id = l.get("listingid").and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))?;
     let d = l.get("description").filter(|d| d.is_object())?;
     let asset = l.get("asset").unwrap_or(&Value::Null);
-    let per_unit = |unit: &str, all: &str| count(l.get(unit)).max(if l.get(unit).is_some() { 0 } else { count(l.get(all)) });
+    let per_unit = |unit: &str, all: &str| if l.get(unit).is_some() { money(l.get(unit)) } else { money(l.get(all)) };
     let price = per_unit("unPricePerUnit", "unPrice");
     let fee = per_unit("unFeePerUnit", "unFee");
     if price == 0 {
@@ -535,11 +550,13 @@ pub fn parse_item(text_: &str) -> Result<Option<ItemPage>> {
                 .collect()
         })
         .unwrap_or_default();
+    let received = listings.len();
     let listings: Vec<ListingRow> = listings.iter().filter_map(parse_listing).collect();
     Ok(Some(ItemPage {
         total: whole(data.get("total_count")).map_or(listings.len(), |n| n as usize),
         start: whole(data.get("start")).unwrap_or(0) as usize,
         more: yes(data.get("more")),
+        received,
         listings,
         facets,
     }))
@@ -641,7 +658,7 @@ pub async fn about(ws: &WebSession, hash_name: &str) -> Result<Option<About>> {
 #[serde(rename_all = "camelCase")]
 pub struct Level {
     /// What a buyer pays (or offers) for one, in minor units.
-    pub price: u32,
+    pub price: u64,
     pub quantity: u32,
 }
 
@@ -651,8 +668,8 @@ pub struct Level {
 #[serde(rename_all = "camelCase")]
 pub struct Depth {
     pub currency: u32,
-    pub lowest_sell: Option<u32>,
-    pub highest_buy: Option<u32>,
+    pub lowest_sell: Option<u64>,
+    pub highest_buy: Option<u64>,
     pub sell_count: u32,
     pub buy_count: u32,
     /// Cheapest first.
@@ -666,9 +683,14 @@ pub struct Depth {
 
 /// Price levels out of Steam's flat list of price, quantity, price, quantity…
 fn levels(v: Option<&Value>) -> (Vec<Level>, usize) {
-    let flat: Vec<u32> = v.and_then(Value::as_array).map(|a| a.iter().map(|n| count(Some(n))).collect()).unwrap_or_default();
+    let flat: Vec<u64> = v.and_then(Value::as_array).map(|a| a.iter().map(|n| money(Some(n))).collect()).unwrap_or_default();
     let all = flat.len() / 2;
-    let shown = flat.chunks_exact(2).take(LEVELS).filter(|pair| pair[0] > 0 && pair[1] > 0).map(|pair| Level { price: pair[0], quantity: pair[1] }).collect();
+    let shown = flat
+        .chunks_exact(2)
+        .take(LEVELS)
+        .filter(|pair| pair[0] > 0 && pair[1] > 0)
+        .map(|pair| Level { price: pair[0], quantity: pair[1].min(u32::MAX as u64) as u32 })
+        .collect();
     (shown, all.saturating_sub(LEVELS))
 }
 
@@ -683,8 +705,9 @@ pub fn parse_depth(text_: &str) -> Result<Option<Depth>> {
     let (buys, more_buys) = levels(data.get("rgCompactBuyOrders"));
     Ok(Some(Depth {
         currency: book.currency,
-        lowest_sell: book.lowest_sell,
-        highest_buy: book.highest_buy,
+        // Read here, not taken from the book above: that one keeps to 32 bits.
+        lowest_sell: Some(money(data.get("amtMinSellOrder"))).filter(|&p| p > 0),
+        highest_buy: Some(money(data.get("amtMaxBuyOrder"))).filter(|&p| p > 0),
         sell_count: book.sell_listings,
         buy_count: count(data.get("cBuyOrders")),
         sells,
@@ -710,18 +733,18 @@ pub async fn depth(ws: &WebSession, hash_name: &str) -> Result<Option<Depth>> {
 #[serde(rename_all = "camelCase")]
 pub struct History {
     pub currency: u32,
-    pub points: Vec<(i64, u32, u32)>,
+    pub points: Vec<(i64, u64, u32)>,
 }
 
 pub fn parse_history(text_: &str) -> Result<Option<History>> {
     let Some(data) = query_data(text_, "the price history")? else { return Ok(None) };
     let Some(prices) = data.get("prices").and_then(Value::as_array) else { return Ok(None) };
-    let mut points: Vec<(i64, u32, u32)> = prices
+    let mut points: Vec<(i64, u64, u32)> = prices
         .iter()
         .filter_map(|p| {
             let time = p.get("time").and_then(Value::as_i64).filter(|&t| t > 0)?;
-            let median = fraction(p.get("price_median")).filter(|m| m.is_finite() && *m > 0.0 && *m < 4e7)?;
-            Some((time, (median * 100.0).round() as u32, count(p.get("purchases"))))
+            let median = fraction(p.get("price_median")).filter(|m| m.is_finite() && *m > 0.0 && *m < 1e13)?;
+            Some((time, (median * 100.0).round() as u64, count(p.get("purchases"))))
         })
         .collect();
     points.sort_by_key(|p| p.0);
@@ -853,11 +876,23 @@ pub struct Bought {
     pub message: String,
     /// The wallet after a purchase, where Steam says.
     pub balance: Option<u64>,
+    /// No telling whether it went through: Steam's market gave no answer of
+    /// its own (none came at all, or a server in front of it answered in its
+    /// place). It must not be called failed, nor sent again unlooked.
+    pub unsure: bool,
 }
 
 /// Reads Steam's answer to a purchase or to placing a buy order.
 pub fn parse_bought(status: u16, text_: &str) -> Bought {
     let v: Value = serde_json::from_str(text_).unwrap_or(Value::Null);
+    if !v.is_object() {
+        // Not the market's answer. With a 4xx the request was turned down
+        // before it; anything else (a gateway's error page, an "OK" with a
+        // page in it) says nothing about what the market did with it.
+        let unsure = !(400..500).contains(&status);
+        let message = if unsure { format!("Steam's market gave no answer of its own (HTTP {status})") } else { format!("Steam refused (HTTP {status})") };
+        return Bought { unsure, message, ..Default::default() };
+    }
     let confirmation_id = v
         .get("confirmation")
         .and_then(|c| c.get("confirmation_id"))
@@ -868,6 +903,12 @@ pub fn parse_bought(status: u16, text_: &str) -> Bought {
         return Bought { needs_confirmation: true, confirmation_id, message, ..Default::default() };
     }
     let success = v.get("success");
+    // Steam's own "timed out" (result 16): it gave up waiting on itself, and
+    // what was asked for may be done all the same.
+    if whole(success) == Some(16) {
+        let message = if message.is_empty() { "Steam timed out".to_string() } else { plain(&message) };
+        return Bought { unsure: true, message, ..Default::default() };
+    }
     // A purchase answers 200 with the wallet; an order answers "success": 1.
     let ok = (200..300).contains(&status) && v.is_object() && success.is_none_or(|s| yes(Some(s)));
     if ok {
@@ -926,6 +967,7 @@ pub async fn buy_listing(ws: &WebSession, item: &ToBuy, buyer: &Buyer, confirmat
     form.extend(billing_form(buyer, confirmation.unwrap_or("0")));
     let url = community_url(&format!("/market/buylisting/{}", item.listing_id));
     let (status, text) = ws.post_form(&url, &listing_page(&item.hash_name), &form).await?;
+    community::signed_out(&text)?;
     Ok(parse_bought(status, &text))
 }
 
@@ -957,6 +999,7 @@ pub async fn create_buy_order(
     ];
     form.extend(billing_form(buyer, confirmation.unwrap_or("0")));
     let (status, text) = ws.post_form(&community_url("/market/createbuyorder/"), &listing_page(hash_name), &form).await?;
+    community::signed_out(&text)?;
     Ok(parse_bought(status, &text))
 }
 
@@ -1017,8 +1060,8 @@ pub struct MyListing {
     pub icon_url: String,
     pub color: String,
     /// What a buyer pays, and what of it arrives, in minor units.
-    pub buyer_pays: u32,
-    pub you_receive: u32,
+    pub buyer_pays: u64,
+    pub you_receive: u64,
     pub currency: u32,
     /// "active", "pending" (to confirm in the mobile app) or "held".
     pub status: String,
@@ -1035,7 +1078,7 @@ pub struct MyOrder {
     pub icon_url: String,
     pub color: String,
     /// What is offered for one, in minor units.
-    pub price: u32,
+    pub price: u64,
     pub quantity: u32,
     pub remaining: u32,
     pub currency: u32,
@@ -1046,7 +1089,41 @@ pub struct MyOrder {
 pub struct Mine {
     pub listings: Vec<MyListing>,
     pub orders: Vec<MyOrder>,
+    /// How many of the account's listings (of any game) weren't read: it
+    /// has more than are read in one go. CS2 ones may be among them.
+    pub unread: usize,
 }
+
+impl Mine {
+    /// Takes in another page of the same account's: Steam sends the listings
+    /// to confirm and the buy orders with every page, so each is kept once.
+    fn add(&mut self, page: Mine) {
+        for l in page.listings {
+            if !self.listings.iter().any(|have| have.listing_id == l.listing_id) {
+                self.listings.push(l);
+            }
+        }
+        for o in page.orders {
+            if !self.orders.iter().any(|have| have.order_id == o.order_id) {
+                self.orders.push(o);
+            }
+        }
+    }
+}
+
+/// One page of the account's listings: the CS2 ones on it, how many
+/// listings of any game Steam sent, and how many there are in all.
+#[derive(Debug, Default, PartialEq)]
+pub struct MinePage {
+    pub mine: Mine,
+    pub sent: usize,
+    pub total: usize,
+}
+
+/// Listings come a hundred at a time, and an account that sells trading
+/// cards has hundreds: no more pages than this are read.
+const MINE_PAGES: usize = 30;
+const MINE_PAGE: usize = 100;
 
 /// Steam writes a listing's currency as 2000 plus its id.
 fn listed_currency(v: Option<&Value>) -> u32 {
@@ -1054,8 +1131,8 @@ fn listed_currency(v: Option<&Value>) -> u32 {
     if c > 2000 { c - 2000 } else { c }
 }
 
-/// Reads the account's listings and buy orders, the CS2 ones of them.
-pub fn parse_mine(text_: &str) -> Result<Mine> {
+/// Reads a page of the account's listings and buy orders, the CS2 ones of them.
+pub fn parse_mine(text_: &str) -> Result<MinePage> {
     let v: Value = serde_json::from_str(text_).map_err(|_| anyhow!("Steam answered with a page instead of your listings"))?;
     if !yes(v.get("success")) {
         return Err(SessionEnded.into());
@@ -1069,7 +1146,7 @@ pub fn parse_mine(text_: &str) -> Result<Mine> {
             if !cs2(asset) {
                 continue;
             }
-            let (price, fee) = (count(l.get("price")), count(l.get("fee")));
+            let (price, fee) = (money(l.get("price")), money(l.get("fee")));
             listings.push(MyListing {
                 listing_id,
                 hash_name: text(asset, "market_hash_name"),
@@ -1099,7 +1176,7 @@ pub fn parse_mine(text_: &str) -> Result<Mine> {
                 name: Some(text(d, "market_name")).filter(|n| !n.is_empty()).unwrap_or_else(|| hash_name.clone()),
                 icon_url: icon(&text(d, "icon_url"), 96),
                 color: text(d, "name_color"),
-                price: count(o.get("price")),
+                price: money(o.get("price")),
                 quantity: count(o.get("quantity")),
                 remaining: count(o.get("quantity_remaining")),
                 currency: listed_currency(o.get("wallet_currency")),
@@ -1107,12 +1184,37 @@ pub fn parse_mine(text_: &str) -> Result<Mine> {
             })
         })
         .collect();
-    Ok(Mine { listings, orders })
+    let sent = v.get("listings").and_then(Value::as_array).map_or(0, Vec::len);
+    let total = whole(v.get("total_count")).or_else(|| whole(v.get("num_active_listings"))).map_or(sent, |n| n as usize);
+    Ok(MinePage { mine: Mine { listings, orders, unread: 0 }, sent, total })
 }
 
+/// The account's CS2 listings and buy orders. Its listings of every game
+/// come together, a hundred to a page, so all pages are read: the CS2 ones
+/// of an account with hundreds of trading cards for sale are rarely on the
+/// first.
 pub async fn mine(ws: &WebSession) -> Result<Mine> {
-    let text = ws.get_text(&community_url("/market/mylistings?norender=1&start=0&count=100")).await?;
-    parse_mine(&text)
+    let mut all = Mine::default();
+    let mut start = 0;
+    for page in 0..MINE_PAGES {
+        if page > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        }
+        let text = ws.get_text(&community_url(&format!("/market/mylistings?norender=1&start={start}&count={MINE_PAGE}"))).await?;
+        let MinePage { mine, sent, total } = parse_mine(&text)?;
+        all.add(mine);
+        start += sent;
+        // What is left when the reading stops is said, not passed over: it
+        // may hold CS2 listings. A page with nothing on it is the end.
+        all.unread = if sent == 0 { 0 } else { total.saturating_sub(start) };
+        if all.unread == 0 {
+            break;
+        }
+    }
+    if all.unread > 0 {
+        crate::logbus::warn("cs2", format!("This account has {} listings more than the {start} read: its CS2 listings among those aren't shown", all.unread));
+    }
+    Ok(all)
 }
 
 // ------------------------------------------------------------- inventory ---
@@ -1309,6 +1411,19 @@ mod tests {
     #[test]
     fn no_answer_from_the_search_is_told_apart_from_no_results() {
         assert_eq!(parse_hits(r#"{"data":null}"#).unwrap(), None);
+        // A result that can't be read (no description came with it) is left
+        // out, and still counted as sent: the next answer starts after it.
+        // 2.5 counted what it could read, so a list with one such result
+        // among its first fifty ended there.
+        let gap = parse_hits(
+            r#"{"data":{"start":0,"total_count":60,"grouping":1,"results":[
+                {"strHash":"A","cSellOrders":1,"eCurrency":1,"strMinSellSubtotal":"$1.00","asset_description":{"market_hash_name":"A","market_name":"A"}},
+                {"strHash":"B","cSellOrders":1,"eCurrency":1,"strMinSellSubtotal":"$1.00"},
+                {"strHash":"C","cSellOrders":1,"eCurrency":1,"strMinSellSubtotal":"$1.00","asset_description":{"market_hash_name":"C","market_name":"C"}}]}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((gap.results.len(), gap.received, gap.total), (2, 3, 60));
         let none = parse_hits(r#"{"data":{"start":0,"total_count":0,"grouping":1,"facets":[],"results":[]}}"#).unwrap().unwrap();
         assert_eq!((none.total, none.results.len()), (0, 0));
         assert!(parse_hits("<html>Sorry!</html>").is_err());
@@ -1459,14 +1574,82 @@ mod tests {
         // Refused, with Steam's reason.
         let gone = parse_bought(502, r#"{"message":"The listing you tried to purchase is no longer available."}"#);
         assert_eq!((gone.ok, gone.needs_confirmation, gone.message.as_str()), (false, false, "The listing you tried to purchase is no longer available."));
-        // An answer that isn't Steam's: refused, with the status.
-        assert_eq!(parse_bought(500, "<html>").message, "Steam refused (HTTP 500)");
-        assert!(!parse_bought(200, "<html>").ok);
+        // Turned down before it got to the market: refused, with the status.
+        let bad = parse_bought(400, "<html>");
+        assert_eq!((bad.ok, bad.unsure, bad.message.as_str()), (false, false, "Steam refused (HTTP 400)"));
         // A buy order placed, and one Steam says no to with a 200.
         let order = parse_bought(200, r#"{"success":1,"buy_orderid":"7340298113"}"#);
         assert_eq!((order.ok, order.order_id.as_deref()), (true, Some("7340298113")));
         let no = parse_bought(200, r#"{"success":25,"message":"You already have an active buy order for this item."}"#);
         assert_eq!((no.ok, no.message.as_str()), (false, "You already have an active buy order for this item."));
+        // What the market itself answered leaves no doubt, whichever way it went.
+        assert!(![ok, wait, gone, order, no].iter().any(|b| b.unsure));
+    }
+
+    #[test]
+    fn an_answer_that_isnt_the_markets_leaves_a_purchase_unsure_not_refused() {
+        // 2.5 called all of these "Steam refused": a purchase that had gone
+        // through read "Not bought", and could be bought a second time.
+        // A server in front of the market answering in its place:
+        let gateway = parse_bought(502, "<html><body><h1>502 Bad Gateway</h1></body></html>");
+        assert_eq!((gateway.ok, gateway.unsure, gateway.message.as_str()), (false, true, "Steam's market gave no answer of its own (HTTP 502)"));
+        // "OK" with a page, with nothing, or with no answer in it.
+        for nothing in ["<html>", "", "null", "[]"] {
+            let b = parse_bought(200, nothing);
+            assert!(!b.ok && b.unsure && !b.needs_confirmation, "{nothing:?}: {b:?}");
+        }
+        // Steam's own "timed out" (16), with or without words to it.
+        let late = parse_bought(200, r#"{"success":16}"#);
+        assert_eq!((late.ok, late.unsure, late.message.as_str()), (false, true, "Steam timed out"));
+        assert!(parse_bought(200, r#"{"success":16,"message":"Request timed out."}"#).unsure);
+        // Waiting to be confirmed is still told, even with a timeout beside it.
+        assert!(parse_bought(200, r#"{"success":16,"need_confirmation":true,"confirmation":{"confirmation_id":"7"}}"#).needs_confirmation);
+    }
+
+    #[test]
+    fn one_page_of_own_listings_says_how_many_it_held_and_how_many_there_are() {
+        // 150 listings, the CS2 one the 121st: 2.5 read the first hundred and stopped.
+        let card = |i: usize| format!(r#"{{"listingid":"{}","price":3,"fee":2,"currencyid":"2031","asset":{{"appid":753,"market_hash_name":"440-Card {i}"}}}}"#, 5000 + i);
+        let first = format!(r#"{{"success":true,"total_count":150,"listings":[{}],"listings_to_confirm":[],"buy_orders":[{{"appid":730,"hash_name":"Kilowatt Case","wallet_currency":2031,"price":"30","quantity":"5","quantity_remaining":"4","buy_orderid":"444"}}]}}"#, (0..100).map(card).collect::<Vec<_>>().join(","));
+        let mut rest: Vec<String> = (100..150).map(card).collect();
+        rest[20] = r#"{"listingid":"9120","price":8000,"fee":1200,"currencyid":"2031","asset":{"appid":730,"market_hash_name":"AK-47 | Redline (Field-Tested)"}}"#.to_string();
+        let second = format!(r#"{{"success":true,"total_count":150,"listings":[{}],"buy_orders":[{{"appid":730,"hash_name":"Kilowatt Case","wallet_currency":2031,"price":"30","quantity":"5","quantity_remaining":"4","buy_orderid":"444"}}]}}"#, rest.join(","));
+        let (a, b) = (parse_mine(&first).unwrap(), parse_mine(&second).unwrap());
+        assert_eq!((a.sent, a.total, a.mine.listings.len()), (100, 150, 0), "the first page holds no CS2 listing, and says there is more");
+        assert_eq!((b.sent, b.total, b.mine.listings.len()), (50, 150, 1));
+        let mut all = Mine::default();
+        all.add(a.mine);
+        all.add(b.mine);
+        assert_eq!(all.listings.iter().map(|l| (l.listing_id.as_str(), l.buyer_pays, l.you_receive)).collect::<Vec<_>>(), [("9120", 9200, 8000)]);
+        assert_eq!(all.orders.len(), 1, "the buy orders come with every page and are kept once");
+        // Without a total, what was sent is all there is.
+        let bare = parse_mine(r#"{"success":true,"listings":[]}"#).unwrap();
+        assert_eq!((bare.sent, bare.total), (0, 0));
+    }
+
+    #[test]
+    fn amounts_beyond_32_bits_are_read_as_they_are() {
+        // In dong a dear item costs more minor units than 32 bits hold
+        // (42,949,672.95): 2.5 showed every such price as 42,949,673.
+        let listing = parse_listing(&json!({
+            "listingid": "3", "unPrice": "4500000000", "unFee": "675000000", "eCurrency": 15,
+            "description": {"market_hash_name": "AK-47 | Redline (Field-Tested)", "market_name": "AK-47 | Redline (Field-Tested)"},
+            "asset": {"id": "1"}
+        }))
+        .unwrap();
+        assert_eq!((listing.price, listing.fee, listing.total), (4_500_000_000, 675_000_000, 5_175_000_000));
+        let book = parse_depth(r#"{"data":{"success":true,"data":{"eCurrency":15,"amtMinSellOrder":"5175000000","amtMaxBuyOrder":"4800000000","cSellOrders":3,"cBuyOrders":2,
+            "rgCompactSellOrders":[5175000000,1,5300000000,2],"rgCompactBuyOrders":[4800000000,1]}}}"#)
+        .unwrap()
+        .unwrap();
+        assert_eq!((book.lowest_sell, book.highest_buy), (Some(5_175_000_000), Some(4_800_000_000)));
+        assert_eq!(book.sells, [Level { price: 5_175_000_000, quantity: 1 }, Level { price: 5_300_000_000, quantity: 2 }]);
+        let history = parse_history(r#"{"data":{"ecurrency":15,"prices":[{"time":1795798800,"price_median":51750000,"purchases":"1"}]}}"#).unwrap().unwrap();
+        assert_eq!(history.points, [(1_795_798_800, 5_175_000_000, 1)]);
+        let mine = parse_mine(r#"{"success":true,"listings":[{"listingid":"1","price":4500000000,"fee":675000000,"currencyid":"2015","asset":{"appid":730,"market_hash_name":"x"}}]}"#).unwrap().mine;
+        assert_eq!((mine.listings[0].buyer_pays, mine.listings[0].you_receive), (5_175_000_000, 4_500_000_000));
+        assert_eq!(market::money_minor("51.750.000₫"), Some(5_175_000_000));
+        assert_eq!(market::money_cents("51.750.000₫"), None, "too much for the fee arithmetic, which says so instead of rounding");
     }
 
     #[test]
@@ -1488,7 +1671,9 @@ mod tests {
           "listings_on_hold":[],
           "buy_orders":[{"appid":730,"hash_name":"Kilowatt Case","wallet_currency":2031,"price":"30","quantity":"5","quantity_remaining":"4","buy_orderid":"444","description":{"market_name":"Kilowatt Case","icon_url":"def"}},
                         {"appid":753,"hash_name":"x","buy_orderid":"555"}]}"#;
-        let mine = parse_mine(text).unwrap();
+        let page = parse_mine(text).unwrap();
+        assert_eq!((page.sent, page.total), (2, 2), "what Steam sent, of any game, and how many there are");
+        let mine = page.mine;
         assert_eq!(mine.listings.iter().map(|l| (l.listing_id.as_str(), l.status.as_str())).collect::<Vec<_>>(), [("111", "active"), ("333", "pending")]);
         assert_eq!((mine.listings[0].buyer_pays, mine.listings[0].you_receive, mine.listings[0].currency), (1000, 870, 31));
         assert_eq!(mine.listings[1].name, "AK-47 | Redline");

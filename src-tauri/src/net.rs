@@ -78,6 +78,9 @@ pub fn reason(e: &reqwest::Error) -> String {
         "the answer was cut off"
     } else if e.is_redirect() {
         "too many redirects"
+    } else if e.is_request() {
+        // It went out, and the line went dead before an answer came.
+        "the connection was lost"
     } else {
         "failed"
     };

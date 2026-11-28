@@ -2,6 +2,33 @@
 
 The section for the version being released becomes the text of its release page.
 
+## 2.6
+
+A release of fixes. Each fault below was made to happen first (in a test, in the browser preview, or with the app run against a stand-in for Steam) and then fixed, and the same check passes now; where the same mistake sat in a second place, it was put right there too. Nothing new to learn; a few things read differently on screen.
+
+CS2 Market:
+
+- **A purchase, a buy order, a trade offer or a listing whose answer never arrives is no longer called failed.** When the connection broke off after the request had gone out (or a server in front of Steam answered in its place, or Steam said it had timed out), 2.5 said "Not bought", "Not placed" or "not listed", or showed the raw error, though Steam may well have done it, and "Send the offer" stayed there to press a second time. Now the dialog says **Steam didn't answer**: that it may have gone through all the same, and where to look before trying again (your inventory and your wallet, shown as it was before and as it is now; My orders; your sent offers; your listings). The same dialog offers no second try, and the lists behind it are read again by themselves.
+- **Waiting for a purchase to be confirmed survives a hiccup.** While Steam waits for you to approve a purchase in the mobile app, IdleKit asks every few seconds. One of those asks going unanswered ended the wait with "Not bought", with the purchase still waiting at Steam. Now it keeps asking (up to four unanswered asks in a row), and a refusal that follows a lost ask is shown as "may have gone through".
+- **My orders shows your CS2 listings however many listings the account has.** Steam hands out an account's listings of every game together, a hundred at a time, and 2.5 read the first hundred: with a few hundred trading cards for sale, the CS2 listings never showed. All of them are read now (up to 3,000; past that the page says how many weren't read).
+- **Prices above 42,949,672.95 show as they are.** In a currency of many small units (dong, rupiah) a dear skin costs more than that, and 2.5 showed every such price as 42,949,673 and would have sent a purchase with the wrong total. Prices, order books, the price history and your own listings are shown in full now; buying such a listing is left to Steam's own market page, and the dialog says so.
+- **"Show more" keeps its place.** When Steam sent a listing or a search result IdleKit couldn't read, the next ones were asked for from the wrong place: a listing showed twice, or the list ended early with "Show more" gone. A listing also showed twice when it was bought with a second page open.
+- **Another account, a clean page.** Picking another account while an item was open, or with items ticked on the Sell tab, kept the first account's item and ticks.
+- **The Sell tab reads prices it can trust.** An order book that couldn't be read once is read again when its item is ticked again; a price is no longer suggested from an order book read long ago; an order book can't stay "on its way" for good after the tab is left mid-read; and when your wallet can't be read, amounts are no longer shown as US dollars and nothing can be listed until it can.
+- **A refresh that fails leaves what was there.** The order book and the listings read before stay in view, with a line saying they couldn't be read again.
+- **Cancelling and removing.** After cancelling an order or removing listings the lists are read again even when Steam's answer never came, and an order cancelled while the list was being read no longer comes back from that older reading.
+- **A trade link is read however it was copied:** without the `https://`, with words around it, or with `&amp;` in it (2.5 took that one and dropped its token without a word, so the offer was refused).
+- **An update can't install itself in the middle of a purchase.** With "install updates by itself" on, IdleKit already waited while it priced or listed; buying, placing an order and sending or accepting an offer now count as work under way too, also between two asks of a purchase that waits to be confirmed.
+
+The rest of IdleKit:
+
+- **Another account no longer inherits what was typed or opened for the first.** On the Market, a price typed for one account's item stayed in the box for another account's item of the same name. On Card Farming, the badges checked for one account showed under the other, where skipping a game would have gone to the wrong account. On Achievements, a game left open showed the first account's count.
+- **Only numbers count as numbers.** A stat box took "abc", "0x10" or "1.5" (for a whole-number stat) as a changed value; the Market's price box read "0x10" as 16.00. Pasting a game's store address into Add by AppID added the address's digits run together (`…/app/1145360/Hades_2/` became app 11453602); now it adds the game. A decimal typed into a whole-number setting ("12.5" games at once) was refused when saved, and every setting changed after it was refused with it.
+- **Amounts in a currency IdleKit has no name for are no longer written as US dollars**, and eight more of Steam's currencies have their names. The Market writes no amount out as money before Steam has said which currency your wallet is in.
+- **An older answer can't undo a newer one.** Two changes made close together (two favourites, say) could leave the first one showing as not made.
+- **One fault no longer breaks everything after it.** A fault while a list or the settings were in use left them unusable until IdleKit was started again; now the fault is logged and the rest goes on. The log also keeps hiding sign-in names after such a fault, where before it would have written them out.
+- **Arithmetic at the edges:** fees on the largest prices no longer run past what a price can hold, a price is no longer suggested from an overflowed sum, and a number from Steam too large to be what it stands for (a trade offer's state, a game's number) is dropped instead of being cut down to a valid one.
+
 ## 2.5
 
 - **A CS2 Market page.** Counter-Strike 2's items on the Steam Community Market, inside IdleKit: cases, keys, skins, knives, gloves, stickers and the rest. It asks Steam the way Steam's own market pages do, and sits under Market in the sidebar.

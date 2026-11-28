@@ -1,6 +1,7 @@
 //! Achievement unlocker: works through the account's unlock queue, unlocking
 //! achievements one by one with randomized (or imported) delays, optionally
 //! only inside a daily time window. Needs the local Steam client.
+use crate::sync::Locked;
 use crate::config::{ImportedTiming, UnlockerSettings};
 use crate::logbus;
 use crate::state::App;
@@ -134,17 +135,17 @@ pub fn secs_until_window(now: NaiveTime, start: NaiveTime, end: NaiveTime) -> i6
 
 impl UnlockerManager {
     pub fn all(&self) -> Vec<UnlockStatus> {
-        self.status.lock().unwrap().values().map(|s| s.lock().unwrap().clone()).collect()
+        self.status.locked().values().map(|s| s.locked().clone()).collect()
     }
 
     pub fn stop(&self, steam_id: &str) {
-        if let Some(t) = self.runs.lock().unwrap().get(steam_id) {
+        if let Some(t) = self.runs.locked().get(steam_id) {
             t.cancel();
         }
     }
 
     pub fn stop_everything(&self) {
-        for t in self.runs.lock().unwrap().values() {
+        for t in self.runs.locked().values() {
             t.cancel();
         }
     }
@@ -157,7 +158,7 @@ impl UnlockerManager {
         }
         let token = CancellationToken::new();
         {
-            let mut runs = self.runs.lock().unwrap();
+            let mut runs = self.runs.locked();
             if runs.contains_key(&steam_id) {
                 bail!("The unlocker is already running for this account");
             }
@@ -180,7 +181,7 @@ impl UnlockerManager {
                 .collect(),
             unlocked: 0,
         }));
-        self.status.lock().unwrap().insert(steam_id.clone(), shared.clone());
+        self.status.locked().insert(steam_id.clone(), shared.clone());
         emit(&shared);
 
         tokio::spawn(async move {
@@ -199,7 +200,7 @@ impl UnlockerManager {
                         let result = unlock_game(&app, &sid, appid, &token, &shared).await;
                         let _ = app.idler.stop(&app, &sid, &[appid], Some("unlocker")).await;
                         // Whatever happened, don't leave the game "running" in Steam.
-                        let open = app.ach_open.lock().unwrap().contains(&appid);
+                        let open = app.ach_open.locked().contains(&appid);
                         if !app.idler.anyone_idling(appid) && !open {
                             app.helpers.stop(appid).await;
                         }
@@ -230,9 +231,9 @@ impl UnlockerManager {
                     }
                 })
                 .await;
-            app.unlocker.runs.lock().unwrap().remove(&steam_id);
+            app.unlocker.runs.locked().remove(&steam_id);
             {
-                let mut st = shared.lock().unwrap();
+                let mut st = shared.locked();
                 st.running = false;
                 st.phase = if token.is_cancelled() { "stopped" } else { "done" }.into();
                 st.message = format!("{} achievement(s) unlocked", st.unlocked);
@@ -245,13 +246,13 @@ impl UnlockerManager {
 }
 
 fn emit(shared: &Arc<Mutex<UnlockStatus>>) {
-    let snapshot = shared.lock().unwrap().clone();
+    let snapshot = shared.locked().clone();
     logbus::emit("unlock://status", snapshot);
 }
 
 fn update(shared: &Arc<Mutex<UnlockStatus>>, appid: u32, f: impl FnOnce(&mut UnlockGame)) {
     {
-        let mut st = shared.lock().unwrap();
+        let mut st = shared.locked();
         if let Some(g) = st.games.iter_mut().find(|g| g.appid == appid) {
             f(g);
         }
@@ -384,7 +385,7 @@ async fn unlock_game(
         match set_one(app, appid, &c.api_name).await {
             Ok(true) => {
                 logbus::info("unlocker", format!("{name}: unlocked \"{}\"", c.name));
-                shared.lock().unwrap().unlocked += 1;
+                shared.locked().unlocked += 1;
             }
             Ok(false) => logbus::warn("unlocker", format!("{name}: Steam refused \"{}\"", c.name)),
             Err(e) => logbus::warn("unlocker", format!("{name}: \"{}\" failed: {e:#}", c.name)),
@@ -394,7 +395,7 @@ async fn unlock_game(
             g.remaining = (todo.len() - i - 1) as u32;
             g.message.clear();
         });
-        if !us.idle_while_unlocking && !app.idler.anyone_idling(appid) && !app.ach_open.lock().unwrap().contains(&appid) {
+        if !us.idle_while_unlocking && !app.idler.anyone_idling(appid) && !app.ach_open.locked().contains(&appid) {
             app.helpers.stop(appid).await;
         }
     }

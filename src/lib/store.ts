@@ -135,6 +135,11 @@ let pendingWrite: ReturnType<typeof setTimeout> | undefined;
 let nextLine = 1;
 /** Whether init has run (see init). */
 let initStarted = false;
+/** Which ask for the accounts, and for each account's games, was made last and which was applied last: answers can come back out of order. */
+let accountsAsked = 0;
+let accountsApplied = 0;
+const gamesAsked: Record<string, number> = {};
+const gamesApplied: Record<string, number> = {};
 /** How many lines the Logs page keeps. */
 const LOG_LINES = 1500;
 /** The longest new lines wait when no frame is drawn to add them on. */
@@ -281,7 +286,12 @@ export const useApp = create<State>((set, get) => ({
   },
 
   async refreshAccounts() {
+    // Asked for after every change, sometimes twice close together: an
+    // answer that comes in after a later ask's answer is the older state.
+    const mine = ++accountsAsked;
     const accounts = await api.accounts();
+    if (mine < accountsApplied) return;
+    accountsApplied = mine;
     set((s) => ({
       accounts,
       activeId: accounts.some((a) => a.steamId === s.activeId) ? s.activeId : (accounts[0]?.steamId ?? null),
@@ -300,15 +310,20 @@ export const useApp = create<State>((set, get) => ({
   },
 
   async loadGames(steamId, refresh = false) {
+    // The list is asked for again whenever names arrive: of two answers, the one asked for later stands.
+    const mine = (gamesAsked[steamId] = (gamesAsked[steamId] ?? 0) + 1);
     set((s) => ({ gamesLoading: { ...s.gamesLoading, [steamId]: true }, gamesError: { ...s.gamesError, [steamId]: null } }));
     try {
       const list = await api.games(steamId, refresh);
+      if (mine < (gamesApplied[steamId] ?? 0)) return;
+      gamesApplied[steamId] = mine;
       rememberIcons(list);
       set((s) => ({ games: { ...s.games, [steamId]: list } }));
     } catch (e) {
-      set((s) => ({ gamesError: { ...s.gamesError, [steamId]: errorText(e) } }));
+      if (mine === gamesAsked[steamId]) set((s) => ({ gamesError: { ...s.gamesError, [steamId]: errorText(e) } }));
     } finally {
-      set((s) => ({ gamesLoading: { ...s.gamesLoading, [steamId]: false } }));
+      // Still loading while a later ask is on its way.
+      if (mine === gamesAsked[steamId]) set((s) => ({ gamesLoading: { ...s.gamesLoading, [steamId]: false } }));
     }
   },
 

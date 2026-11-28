@@ -304,6 +304,8 @@ export interface PriceInfo {
 export interface PricesUpdate {
   steamId: string;
   wallet: Wallet;
+  /** Steam has said which currency the wallet is in; false while it is only assumed (a US-dollar one). */
+  walletKnown: boolean;
   items: PriceInfo[];
 }
 
@@ -320,6 +322,8 @@ export interface SellOutcome {
   ok: boolean;
   needsConfirmation: boolean;
   message: string;
+  /** No telling whether it was listed: no answer came, or none of the market's own. */
+  unsure: boolean;
 }
 
 export interface MarketProgress {
@@ -464,6 +468,8 @@ export interface Cs2Hit {
 export interface Cs2Hits {
   total: number;
   start: number;
+  /** How many results Steam sent in this answer, readable or not: where the next answer starts. */
+  received: number;
   results: Cs2Hit[];
   inDescriptions: boolean;
   walletCurrency: number;
@@ -518,6 +524,8 @@ export interface Cs2ItemPage {
   total: number;
   start: number;
   more: boolean;
+  /** How many listings Steam sent in this answer: the next one starts after them, whatever of them could be shown. */
+  received: number;
   listings: Cs2Listing[];
   facets: Cs2TagCount[];
 }
@@ -580,6 +588,8 @@ export interface Cs2Bought {
   orderId: string | null;
   message: string;
   balance: number | null;
+  /** No telling whether it went through: no answer came, or none that says. Not failed, and not to be sent again unlooked. */
+  unsure: boolean;
 }
 
 export interface Cs2OrderStatus {
@@ -618,6 +628,8 @@ export interface Cs2MyOrder {
 export interface Cs2Mine {
   listings: Cs2MyListing[];
   orders: Cs2MyOrder[];
+  /** How many of the account's listings (of any game) weren't read: more than are read in one go. */
+  unread: number;
 }
 
 export interface Cs2Item {
@@ -681,6 +693,8 @@ export interface TradeOutcome {
   needsConfirmation: boolean;
   byEmail: boolean;
   message: string;
+  /** No telling whether it went through: no answer came, or none that says. Not refused, and not to be sent again unlooked. */
+  unsure: boolean;
 }
 
 export interface AssetRef {

@@ -101,28 +101,62 @@ export function suggestPrice(w: Wallet, lowest: number | null, highest: number |
   return Math.max(p, floor);
 }
 
-// Steam wallet currency ids -> ISO 4217 codes.
+/**
+ * A number typed by hand, as it stands: digits, with a "." or "," before the
+ * decimals where `decimals` allows any. Null for anything else. `Number()`
+ * alone takes "0x10" for 16, "1e3" for 1000 and " " for 0.
+ */
+export function typedNumber(text: string, decimals: number, signed = false): number | null {
+  const t = text.trim();
+  const whole = signed ? "[+-]?\\d+" : "\\d+";
+  const pattern = decimals > 0 ? `^(?:${whole}(?:[.,]\\d{0,${decimals}})?|${signed ? "[+-]?" : ""}[.,]\\d{1,${decimals}})$` : `^${whole}$`;
+  if (!new RegExp(pattern).test(t)) return null;
+  const n = Number(t.replace(",", "."));
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * The AppID in what was typed where one is asked for: the number itself, or
+ * the one in a game's store, community hub or SteamDB address
+ * (".../app/1145360/Hades_II/"). Null when there is none.
+ */
+export function appIdFrom(text: string): number | null {
+  const t = text.trim();
+  const digits = /^\d+$/.test(t) ? t : (/(?:^|\/)app\/(\d+)(?:[/?#]|$)/.exec(t)?.[1] ?? null);
+  if (digits === null || digits.length > 10) return null;
+  const id = Number(digits);
+  return id > 0 && id <= 0xffff_ffff ? id : null;
+}
+
+// Steam's currency ids -> ISO 4217 codes, as Valve numbers them (Steamworks, "Supported Currencies").
 const STEAM_CURRENCIES: Record<number, string> = {
   1: "USD", 2: "GBP", 3: "EUR", 4: "CHF", 5: "RUB", 6: "PLN", 7: "BRL", 8: "JPY", 9: "NOK", 10: "IDR",
   11: "MYR", 12: "PHP", 13: "SGD", 14: "THB", 15: "VND", 16: "KRW", 17: "TRY", 18: "UAH", 19: "MXN",
   20: "CAD", 21: "AUD", 22: "NZD", 23: "CNY", 24: "INR", 25: "CLP", 26: "PEN", 27: "COP", 28: "ZAR",
-  29: "HKD", 30: "TWD", 31: "SAR", 32: "AED", 34: "ARS", 35: "ILS", 37: "KZT", 38: "KWD", 39: "QAR",
-  40: "CRC", 41: "UYU",
+  29: "HKD", 30: "TWD", 31: "SAR", 32: "AED", 33: "SEK", 34: "ARS", 35: "ILS", 36: "BYN", 37: "KZT",
+  38: "KWD", 39: "QAR", 40: "CRC", 41: "UYU", 42: "BGN", 43: "HRK", 44: "CZK", 45: "DKK", 46: "HUF", 47: "RON",
 };
 
-/** A Steam currency's three letters ("SAR"); "USD" for one it doesn't know. */
+/** A Steam currency's three letters ("SAR"); "currency 99" for one it doesn't know, never another currency's name. */
 export function currencyCode(currency: number): string {
-  return STEAM_CURRENCIES[currency] ?? "USD";
+  return STEAM_CURRENCIES[currency] ?? `currency ${currency}`;
 }
 
-/** Minor units -> localized money string in the Steam wallet's currency. */
+/**
+ * Minor units -> localized money string in the Steam wallet's currency. An
+ * amount in a currency the table doesn't know is written as a plain number
+ * with the currency's id: calling it dollars would be saying something
+ * that isn't known.
+ */
 export function money(cents: number | null | undefined, currency = 1): string {
   if (cents == null) return "—";
-  const code = STEAM_CURRENCIES[currency] ?? "USD";
+  const code = STEAM_CURRENCIES[currency];
+  const plain = () => (cents / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (!code) return `${plain()} (currency ${currency})`;
   try {
     return (cents / 100).toLocaleString(undefined, { style: "currency", currency: code });
   } catch {
-    return (cents / 100).toFixed(2);
+    return `${code} ${plain()}`;
   }
 }
 

@@ -1,5 +1,6 @@
 //! Desktop integration: the tray icon, what the window's close button does,
 //! and starting IdleKit when the user signs in.
+use crate::sync::Locked;
 use crate::state::App;
 use crate::{badge, logbus, updates};
 use serde::Serialize;
@@ -299,7 +300,7 @@ pub fn refresh_tray(handle: &AppHandle, app: &App) {
     let text = tray_text(games, farming, unlocking, not_signed_in);
     let Some(tray) = handle.tray_by_id(TRAY_ID) else { return };
     {
-        let mut last = LAST_TOOLTIP.lock().unwrap();
+        let mut last = LAST_TOOLTIP.locked();
         if *last != text {
             let _ = tray.set_tooltip(Some(&text));
             *last = text;

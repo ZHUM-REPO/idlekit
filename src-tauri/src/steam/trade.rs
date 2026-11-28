@@ -52,8 +52,16 @@ pub fn parse_trade_link(input: &str) -> Result<TradeLink> {
         let account = id.checked_sub(STEAM_ID_BASE).and_then(|a| u32::try_from(a).ok()).filter(|&a| a > 0);
         return account.map(|account| TradeLink { account, token: String::new() }).ok_or_else(|| anyhow!("That isn't a player's Steam ID"));
     }
-    let url = reqwest::Url::parse(input).map_err(|_| anyhow!("Paste the other player's trade link (it starts with https://steamcommunity.com/tradeoffer/new/)"))?;
-    if url.host_str() != Some("steamcommunity.com") || !url.path().trim_end_matches('/').eq_ignore_ascii_case("/tradeoffer/new") {
+    // The link itself, out of whatever came with it: words around it, no
+    // "https://" in front, or "&" written "&amp;" as a page's source has it
+    // (read as it stands, that one would lose its token without a word).
+    let pasted = input.replace("&amp;", "&");
+    let found = re!(r#"(?i)(?:^|[\s<("'])(?:https?://)?(?:www\.)?(steamcommunity\.com/tradeoffer/new/?\?[^\s<>"']+)"#)
+        .captures(&pasted)
+        .and_then(|c| c.get(1))
+        .map(|m| format!("https://{}", m.as_str().trim_end_matches(['.', ',', ';', ':', '!', '?', ')'])));
+    let url = reqwest::Url::parse(found.as_deref().unwrap_or(&pasted)).map_err(|_| anyhow!("Paste the other player's trade link (it starts with https://steamcommunity.com/tradeoffer/new/)"))?;
+    if !url.host_str().is_some_and(|h| h.eq_ignore_ascii_case("steamcommunity.com")) || !url.path().trim_end_matches('/').eq_ignore_ascii_case("/tradeoffer/new") {
         bail!("That isn't a trade link: it should start with https://steamcommunity.com/tradeoffer/new/");
     }
     let field = |name: &str| url.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
@@ -156,7 +164,7 @@ pub fn parse_offers(text_: &str) -> Result<Offers> {
                 let d = described.get(&key).copied().unwrap_or(&Value::Null);
                 let name = Some(text(d, "market_name")).filter(|n| !n.is_empty()).unwrap_or_else(|| text(d, "name"));
                 TradeItem {
-                    app: app as u32,
+                    app: u32::try_from(app).unwrap_or(0),
                     context: text(a, "contextid"),
                     asset_id: text(a, "assetid"),
                     name: if name.is_empty() { format!("Item of app {app}") } else { name },
@@ -175,11 +183,13 @@ pub fn parse_offers(text_: &str) -> Result<Offers> {
             .flatten()
             .filter_map(|o| {
                 let id = text(o, "tradeofferid");
-                let account = number(o.get("accountid_other"));
-                if id.is_empty() || account == 0 {
+                // An account's number fits 32 bits: anything else isn't one.
+                let account = u32::try_from(number(o.get("accountid_other"))).ok().filter(|&a| a > 0)? as u64;
+                if id.is_empty() {
                     return None;
                 }
-                let state = number(o.get("trade_offer_state")) as u32;
+                let state = u32::try_from(number(o.get("trade_offer_state"))).unwrap_or(0);
+                let time = |key: &str| i64::try_from(number(o.get(key))).unwrap_or(0);
                 Some(Offer {
                     id,
                     partner: (STEAM_ID_BASE + account).to_string(),
@@ -187,12 +197,12 @@ pub fn parse_offers(text_: &str) -> Result<Offers> {
                     state,
                     state_text: state_text(state).to_string(),
                     ours: o.get("is_our_offer").and_then(Value::as_bool).unwrap_or(false),
-                    created: number(o.get("time_created")) as i64,
-                    updated: number(o.get("time_updated")) as i64,
-                    expires: number(o.get("expiration_time")) as i64,
+                    created: time("time_created"),
+                    updated: time("time_updated"),
+                    expires: time("expiration_time"),
                     give: items(o.get("items_to_give")),
                     receive: items(o.get("items_to_receive")),
-                    held_until: number(o.get("escrow_end_date")) as i64,
+                    held_until: time("escrow_end_date"),
                 })
             })
             .collect()
@@ -310,14 +320,22 @@ pub struct TradeOutcome {
     pub needs_confirmation: bool,
     pub by_email: bool,
     pub message: String,
+    /// No telling whether it went through: Steam gave no answer of its own,
+    /// timed out, or answered without saying. Not to be called refused, nor
+    /// sent again before the offers have been looked at.
+    pub unsure: bool,
+}
+
+/// The number at the end of one of Steam's refusals ("… (15)").
+fn refusal_code(error: &str) -> Option<u32> {
+    re!(r"\((\d+)\)\s*$").captures(error.trim())?.get(1)?.as_str().parse().ok()
 }
 
 /// What Steam's numbered refusals most often mean.
 fn hint(error: &str) -> Option<&'static str> {
-    let code: u32 = re!(r"\((\d+)\)\s*$").captures(error.trim())?.get(1)?.as_str().parse().ok()?;
-    Some(match code {
+    Some(match refusal_code(error)? {
         15 => "the other player can't trade right now, their inventory is full, or the trade link is no longer good",
-        16 => "Steam took too long: the offer may have been sent all the same, so look at the sent offers before trying again",
+        16 => "Steam took too long: it may have gone through all the same, so look at the offers before trying again",
         20 => "Steam's trading is down for the moment",
         25 => "there are too many open offers from this account: cancel some first",
         26 => "one of the items is no longer where it was",
@@ -330,15 +348,25 @@ fn hint(error: &str) -> Option<&'static str> {
 /// Reads Steam's answer to sending or accepting an offer.
 pub fn parse_outcome(status: u16, text_: &str) -> TradeOutcome {
     let v: Value = serde_json::from_str(text_).unwrap_or(Value::Null);
+    if !v.is_object() {
+        // Not the answer of Steam's trading. With a 4xx the request was
+        // turned down before it; anything else (a gateway's error page, an
+        // "OK" with a page in it) says nothing about what became of the offer.
+        let unsure = !(400..500).contains(&status);
+        let message = if unsure { format!("Steam's trading gave no answer of its own (HTTP {status})") } else { format!("Steam refused (HTTP {status})") };
+        return TradeOutcome { unsure, message, ..Default::default() };
+    }
     let error = text(&v, "strError");
-    let good = (200..300).contains(&status) && v.is_object() && error.is_empty();
+    let good = (200..300).contains(&status) && error.is_empty();
     if !good {
         let said = if error.is_empty() { format!("Steam refused (HTTP {status})") } else { error.split_whitespace().collect::<Vec<_>>().join(" ") };
+        // 16 is Steam's own "timed out": the offer may be out all the same.
+        let unsure = refusal_code(&said) == Some(16);
         let message = match hint(&said) {
             Some(more) => format!("{said} Usually this means {more}."),
             None => said,
         };
-        return TradeOutcome { message, ..Default::default() };
+        return TradeOutcome { unsure, message, ..Default::default() };
     }
     let by_email = v.get("needs_email_confirmation").and_then(Value::as_bool).unwrap_or(false);
     let needs_confirmation = by_email || v.get("needs_mobile_confirmation").and_then(Value::as_bool).unwrap_or(false);
@@ -350,7 +378,8 @@ pub fn parse_outcome(status: u16, text_: &str) -> TradeOutcome {
         offer_id,
         needs_confirmation,
         by_email,
-        message: if done { String::new() } else { "Steam's answer didn't say whether it worked: look at the offer on Steam before trying again".into() },
+        message: if done { String::new() } else { "Steam's answer didn't say whether it worked".into() },
+        unsure: !done,
     }
 }
 
@@ -381,6 +410,7 @@ pub async fn send(ws: &WebSession, link: &TradeLink, give: &[AssetRef], receive:
         ("trade_offer_create_params", params.as_str()),
     ];
     let (status, text) = ws.post_form(&community_url("/tradeoffer/new/send"), &link.page(), &form).await?;
+    super::community::signed_out(&text)?;
     Ok(parse_outcome(status, &text))
 }
 
@@ -389,6 +419,7 @@ pub async fn accept(ws: &WebSession, offer_id: &str, partner: &str) -> Result<Tr
     let id = digits(offer_id)?;
     let form = [("sessionid", ws.session_id.as_str()), ("serverid", "1"), ("tradeofferid", id), ("partner", partner), ("captcha", "")];
     let (status, text) = ws.post_form(&community_url(&format!("/tradeoffer/{id}/accept")), &format!("https://steamcommunity.com/tradeoffer/{id}/"), &form).await?;
+    super::community::signed_out(&text)?;
     Ok(parse_outcome(status, &text))
 }
 
@@ -429,6 +460,28 @@ mod tests {
     }
 
     #[test]
+    fn a_trade_link_reads_however_it_was_copied() {
+        let want = (46_143_802, "aB3_dE-9");
+        for pasted in [
+            // Without the "https://", as a chat shows it.
+            "steamcommunity.com/tradeoffer/new/?partner=46143802&token=aB3_dE-9",
+            "http://steamcommunity.com/tradeoffer/new/?partner=46143802&token=aB3_dE-9",
+            "www.steamcommunity.com/tradeoffer/new/?partner=46143802&token=aB3_dE-9",
+            // With words around it.
+            "my link: https://steamcommunity.com/tradeoffer/new/?partner=46143802&token=aB3_dE-9 thanks!",
+            "<https://steamcommunity.com/tradeoffer/new/?partner=46143802&token=aB3_dE-9>",
+            // Copied out of a page's source, where "&" is written "&amp;": 2.5
+            // took the link and dropped its token without a word.
+            "https://steamcommunity.com/tradeoffer/new/?partner=46143802&amp;token=aB3_dE-9",
+            "https://steamcommunity.com/tradeoffer/new?token=aB3_dE-9&partner=46143802",
+            "(https://SteamCommunity.com/tradeoffer/new/?partner=46143802&token=aB3_dE-9).",
+        ] {
+            let link = parse_trade_link(pasted).unwrap_or_else(|e| panic!("{pasted}: {e}"));
+            assert_eq!((link.account, link.token.as_str()), want, "{pasted}");
+        }
+    }
+
+    #[test]
     fn what_isnt_a_trade_link_is_refused() {
         for bad in [
             "",
@@ -438,6 +491,10 @@ mod tests {
             "https://steamcommunity.com/tradeoffer/new/?partner=0&token=abc",
             "https://steamcommunity.com/tradeoffer/new/?partner=12&token=a%22%2C%22x",
             "https://steamcommunity.com/id/someone/",
+            // Steam's name inside another site's address isn't Steam's link.
+            "https://example.com/steamcommunity.com/tradeoffer/new/?partner=46143802&token=aB3_dE-9",
+            "https://example.com/?next=steamcommunity.com/tradeoffer/new/?partner=46143802&token=aB3_dE-9",
+            "https://notsteamcommunity.com/tradeoffer/new/?partner=46143802&token=aB3_dE-9",
             "76561197960265728",
             "12345678901234567",
         ] {
@@ -507,8 +564,51 @@ mod tests {
             "There was an error sending your trade offer. Please try again later. (15) Usually this means the other player can't trade right now, their inventory is full, or the trade link is no longer good."
         );
         assert_eq!(parse_outcome(400, "").message, "Steam refused (HTTP 400)");
-        // "OK" without a word about the offer: not counted as sent.
-        assert!(!parse_outcome(200, "{}").ok);
-        assert!(!parse_outcome(200, "<html>").ok);
+        // What Steam's trading itself answered leaves no doubt.
+        assert!(![&sent, &accepted, &refused, &parse_outcome(400, "")].iter().any(|o| o.unsure));
+    }
+
+    #[test]
+    fn an_answer_that_says_nothing_leaves_an_offer_unsure_not_refused() {
+        // 2.5 called these refused, and left "Send the offer" there to press
+        // again: an offer that gives items away could go out twice.
+        // "OK" without a word about the offer.
+        for nothing in ["{}", "<html>", "", "null"] {
+            let o = parse_outcome(200, nothing);
+            assert!(!o.ok && o.unsure, "{nothing:?}: {o:?}");
+        }
+        // A server in front of Steam's trading answering in its place.
+        let gateway = parse_outcome(504, "<html>Gateway Time-out</html>");
+        assert_eq!((gateway.ok, gateway.unsure, gateway.message.as_str()), (false, true, "Steam's trading gave no answer of its own (HTTP 504)"));
+        // Steam's own "timed out" (16).
+        let late = parse_outcome(500, r#"{"strError":"There was an error sending your trade offer. Please try again later. (16)"}"#);
+        assert!(!late.ok && late.unsure && late.message.contains("it may have gone through all the same"), "{late:?}");
+        // Any other numbered refusal is a refusal.
+        assert!(!parse_outcome(500, r#"{"strError":"There was an error accepting this trade offer. Please try again later. (28)"}"#).unsure);
+    }
+
+    #[test]
+    fn numbers_too_large_to_be_what_they_stand_for_arent_cut_down_to_something_else() {
+        // 2.5 kept the low 32 bits: a state of 4294967298 read as 2 ("active",
+        // with an Accept button), an app of 4294968026 as 730 (CS2).
+        let text = r#"{"response":{"trade_offers_received":[{"tradeofferid":"6001","accountid_other":46143802,"trade_offer_state":4294967298,
+            "time_created":18446744073709551615,"expiration_time":1796000000,
+            "items_to_receive":[{"appid":4294968026,"contextid":"2","assetid":"1","classid":"5","instanceid":"0"}]}]}}"#;
+        let offers = parse_offers(text).unwrap();
+        let o = &offers.received[0];
+        assert_ne!(o.state, 2, "not an offer that can be accepted");
+        assert_ne!(o.receive[0].app, 730, "not a CS2 item");
+        assert_eq!((o.created, o.expires), (0, 1_796_000_000), "a time that is none reads as none, not as a moment before 1970");
+    }
+
+    #[test]
+    fn an_offer_from_a_number_that_is_no_account_is_left_out() {
+        // 2.5 added this to the Steam ID's base and overflowed.
+        let text = r#"{"response":{"trade_offers_received":[
+            {"tradeofferid":"1","accountid_other":18446744073709551615,"trade_offer_state":2},
+            {"tradeofferid":"2","accountid_other":4294967296,"trade_offer_state":2},
+            {"tradeofferid":"3","accountid_other":"46143802","trade_offer_state":2}]}}"#;
+        let offers = parse_offers(text).unwrap();
+        assert_eq!(offers.received.iter().map(|o| (o.id.as_str(), o.partner.as_str())).collect::<Vec<_>>(), [("3", "76561198006409530")]);
     }
 }

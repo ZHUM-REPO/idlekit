@@ -1,6 +1,7 @@
 //! Direct connections to Steam's connection managers (no Steam client needed).
 //! Used for "direct" accounts: idling up to 32 games via ClientGamesPlayed,
 //! online status, owned-games lookup and access-token refresh.
+use crate::sync::Locked;
 use super::webapi::{eresult_name, OwnedGame};
 use crate::{logbus, secrets};
 use anyhow::{anyhow, Result};
@@ -106,7 +107,7 @@ pub struct CmSession {
 
 impl CmSession {
     fn snapshot(&self) -> CmStatus {
-        let s = self.state.lock().unwrap();
+        let s = self.state.locked();
         CmStatus {
             steam_id: self.steam_id.clone(),
             status: if s.status.is_empty() { "offline".into() } else { s.status.clone() },
@@ -118,7 +119,7 @@ impl CmSession {
 
     fn set_status(&self, status: &str, message: impl Into<String>) {
         {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.locked();
             s.status = status.to_string();
             s.message = message.into();
         }
@@ -126,7 +127,7 @@ impl CmSession {
     }
 
     fn games_msg(&self) -> CMsgClientGamesPlayed {
-        let s = self.state.lock().unwrap();
+        let s = self.state.locked();
         let mut msg = CMsgClientGamesPlayed::new();
         if !s.status_text.is_empty() && !s.games.is_empty() {
             let mut g = GamePlayed::new();
@@ -150,7 +151,7 @@ impl CmSession {
 
     async fn push_games(&self) -> Result<()> {
         let _in_order = self.pushing.lock().await;
-        if self.state.lock().unwrap().blocked {
+        if self.state.locked().blocked {
             return Ok(());
         }
         let msg = self.games_msg();
@@ -166,7 +167,7 @@ impl CmSession {
 
     async fn push_persona(&self) -> Result<()> {
         let _in_order = self.pushing.lock().await;
-        let state = self.state.lock().unwrap().persona_state;
+        let state = self.state.locked().persona_state;
         let mut msg = CMsgClientChangeStatus::new();
         msg.set_persona_state(state);
         let Some(conn) = self.current().await else { return Ok(()) };
@@ -359,11 +360,11 @@ impl CmManager {
     pub async fn servers(&self) -> Result<ServerList, ConnectionError> {
         // Taken out first: the lock must be let go before the file is read
         // and the list put back.
-        let kept = self.servers.lock().unwrap().clone();
+        let kept = self.servers.locked().clone();
         let known = kept.or_else(|| {
             let (list, age) = self.load_servers()?;
             let fetched = Instant::now().checked_sub(age).filter(|_| age < SERVERS_FRESH);
-            *self.servers.lock().unwrap() = Some((list.clone(), fetched));
+            *self.servers.locked() = Some((list.clone(), fetched));
             Some((list, fetched))
         });
         if let Some((list, Some(at))) = &known {
@@ -392,7 +393,7 @@ impl CmManager {
                     ),
                 );
                 self.save_servers(&list);
-                *self.servers.lock().unwrap() = Some((list.clone(), Some(Instant::now())));
+                *self.servers.locked() = Some((list.clone(), Some(Instant::now())));
                 Ok(list)
             }
             Err(e) => match known {
@@ -436,8 +437,7 @@ impl CmManager {
 
     fn session(&self, steam_id: &str) -> Arc<CmSession> {
         self.sessions
-            .lock()
-            .unwrap()
+            .locked()
             .entry(steam_id.to_string())
             .or_insert_with(|| {
                 Arc::new(CmSession {
@@ -457,8 +457,7 @@ impl CmManager {
 
     pub fn status(&self, steam_id: &str) -> CmStatus {
         self.sessions
-            .lock()
-            .unwrap()
+            .locked()
             .get(steam_id)
             .map(|s| s.snapshot())
             .unwrap_or_else(|| CmStatus {
@@ -470,7 +469,7 @@ impl CmManager {
     }
 
     pub fn statuses(&self) -> Vec<CmStatus> {
-        self.sessions.lock().unwrap().values().map(|s| s.snapshot()).collect()
+        self.sessions.locked().values().map(|s| s.snapshot()).collect()
     }
 
     pub fn is_online(&self, steam_id: &str) -> bool {
@@ -478,15 +477,15 @@ impl CmManager {
     }
 
     pub async fn connection(&self, steam_id: &str) -> Option<Connection> {
-        let s = self.sessions.lock().unwrap().get(steam_id).cloned()?;
+        let s = self.sessions.locked().get(steam_id).cloned()?;
         let guard = s.conn.lock().await;
         guard.clone()
     }
 
     pub fn configure(&self, steam_id: &str, account_name: &str, persona_state: u32, status_text: &str) {
         let s = self.session(steam_id);
-        *s.account_name.lock().unwrap() = account_name.to_string();
-        let mut st = s.state.lock().unwrap();
+        *s.account_name.locked() = account_name.to_string();
+        let mut st = s.state.locked();
         st.persona_state = persona_state;
         st.status_text = status_text.to_string();
     }
@@ -547,7 +546,7 @@ impl CmManager {
             logbus::warn("direct", format!("{who}: no saved sign-in to connect with; sign in again"));
             return Err(anyhow!("No saved sign-in for this account — sign in again"));
         };
-        let account_name = s.account_name.lock().unwrap().clone();
+        let account_name = s.account_name.locked().clone();
         s.set_status("connecting", "");
         logbus::info("direct", format!("{who}: connecting to Steam"));
         let started = Instant::now();
@@ -584,7 +583,7 @@ impl CmManager {
     /// Take over a connection that was just created by a password sign-in.
     pub async fn adopt(self: &Arc<Self>, steam_id: &str, account_name: &str, conn: Connection) {
         let s = self.session(steam_id);
-        *s.account_name.lock().unwrap() = account_name.to_string();
+        *s.account_name.locked() = account_name.to_string();
         s.wanted.store(true, Ordering::SeqCst);
         self.install(s, conn, None).await;
     }
@@ -594,7 +593,7 @@ impl CmManager {
         let logged_off = conn.one::<CMsgClientLoggedOff>();
         let mut playing = conn.on::<CMsgClientPlayingSessionState>();
         *s.conn.lock().await = Some(conn);
-        s.state.lock().unwrap().blocked = false;
+        s.state.locked().blocked = false;
         s.set_status("online", "");
         let who = logbus::label(&s.steam_id);
         match took {
@@ -636,7 +635,7 @@ impl CmManager {
                             return;
                         }
                         let blocked = state.playing_blocked();
-                        let was = std::mem::replace(&mut s.state.lock().unwrap().blocked, blocked);
+                        let was = std::mem::replace(&mut s.state.locked().blocked, blocked);
                         if blocked {
                             if !was {
                                 logbus::info("direct", format!("{who}: paused, the account is playing a game elsewhere"));
@@ -703,7 +702,7 @@ impl CmManager {
             s.set_status("error", "No saved sign-in for this account — sign in again");
             return Next::Stop;
         };
-        let account_name = s.account_name.lock().unwrap().clone();
+        let account_name = s.account_name.locked().clone();
         s.set_status("reconnecting", format!("Reconnecting (attempt {})…", attempt + 1));
         logbus::info("direct", format!("{who}: reconnecting to Steam (attempt {})", attempt + 1));
         let started = Instant::now();
@@ -736,7 +735,7 @@ impl CmManager {
     }
 
     pub async fn disconnect(&self, steam_id: &str) {
-        let Some(s) = self.sessions.lock().unwrap().get(steam_id).cloned() else { return };
+        let Some(s) = self.sessions.locked().get(steam_id).cloned() else { return };
         s.wanted.store(false, Ordering::SeqCst);
         s.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(conn) = s.conn.lock().await.take() {
@@ -752,33 +751,33 @@ impl CmManager {
     }
 
     pub async fn disconnect_all(&self) {
-        let ids: Vec<String> = self.sessions.lock().unwrap().keys().cloned().collect();
+        let ids: Vec<String> = self.sessions.locked().keys().cloned().collect();
         for id in ids {
             self.disconnect(&id).await;
         }
     }
 
     pub fn forget(&self, steam_id: &str) {
-        self.sessions.lock().unwrap().remove(steam_id);
+        self.sessions.locked().remove(steam_id);
     }
 
     pub async fn set_games(&self, steam_id: &str, games: Vec<u32>) -> Result<()> {
         let s = self.session(steam_id);
-        s.state.lock().unwrap().games = games;
+        s.state.locked().games = games;
         logbus::emit("cm://status", s.snapshot());
         s.push_games().await
     }
 
     pub async fn set_persona(&self, steam_id: &str, persona_state: u32) -> Result<()> {
         let s = self.session(steam_id);
-        s.state.lock().unwrap().persona_state = persona_state;
+        s.state.locked().persona_state = persona_state;
         logbus::emit("cm://status", s.snapshot());
         s.push_persona().await
     }
 
     pub async fn set_status_text(&self, steam_id: &str, text: &str) -> Result<()> {
         let s = self.session(steam_id);
-        s.state.lock().unwrap().status_text = text.to_string();
+        s.state.locked().status_text = text.to_string();
         s.push_games().await
     }
 
@@ -820,7 +819,7 @@ impl CmManager {
     /// reconnects), and the Steam client on this PC keeps its own session.
     pub async fn mint_web_token(&self, steam_id: &str, account_name: &str, refresh_token: &str) -> Result<String, MintError> {
         let who = logbus::label(steam_id);
-        let own = self.sessions.lock().unwrap().get(steam_id).cloned().filter(|s| s.wanted.load(Ordering::SeqCst));
+        let own = self.sessions.locked().get(steam_id).cloned().filter(|s| s.wanted.load(Ordering::SeqCst));
         if let Some(s) = own {
             let waited = Instant::now();
             loop {
@@ -895,7 +894,7 @@ mod tests {
     }
 
     fn fetched_at(cm: &CmManager) -> Option<Instant> {
-        cm.servers.lock().unwrap().as_ref().and_then(|(_, at)| *at)
+        cm.servers.locked().as_ref().and_then(|(_, at)| *at)
     }
 
     #[tokio::test]

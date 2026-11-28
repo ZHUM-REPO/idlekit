@@ -4,6 +4,11 @@
 //! on the clipboard and in the file.
 //!
 //! Also a global event emitter, so background tasks don't need an AppHandle.
+//!
+//! The log's own locks are taken whether or not a fault happened while one
+//! was held (see `sync`): a lock given up on would mean lines lost, or, for
+//! the words to hide, names written out that were to stay hidden.
+use crate::sync::Locked;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -85,10 +90,8 @@ pub fn emit<S: Serialize + Clone>(event: &str, payload: S) {
 /// The lines in memory and the number of this moment, read together: every
 /// line numbered up to it is among them, none after it.
 pub fn snapshot() -> (u64, Vec<LogLine>) {
-    match BUF.lock() {
-        Ok(b) => (SEQ.load(Ordering::SeqCst), b.iter().cloned().collect()),
-        Err(_) => (SEQ.load(Ordering::SeqCst), Vec::new()),
-    }
+    let b = BUF.locked();
+    (SEQ.load(Ordering::SeqCst), b.iter().cloned().collect())
 }
 
 // ------------------------------------------------------------ redaction ---
@@ -302,8 +305,10 @@ pub fn redact_with(text: &str, hidden: &[(String, String)]) -> String {
 }
 
 pub fn redact(text: &str) -> String {
-    let hidden = HIDDEN.lock().map(|h| h.clone()).unwrap_or_default();
-    let users = USERS.lock().map(|u| u.clone()).unwrap_or_default();
+    // Never without the words to hide: a list that couldn't be had would
+    // mean a sign-in name written out as it is.
+    let hidden = HIDDEN.locked().clone();
+    let users = USERS.locked().clone();
     redact_all(text, &hidden, &users)
 }
 
@@ -325,19 +330,19 @@ pub fn hide(word: &str, with: &str) {
     if word.chars().count() < 3 || EVERYDAY_WORDS.contains(&word.to_ascii_lowercase().as_str()) {
         return;
     }
-    if let Ok(mut hidden) = HIDDEN.lock() {
-        if !hidden.iter().any(|(w, _)| w.eq_ignore_ascii_case(word)) {
-            hidden.push((word.to_string(), with.to_string()));
-            // Longest first, so a name that contains another is replaced whole.
-            hidden.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        }
+    let mut hidden = HIDDEN.locked();
+    if !hidden.iter().any(|(w, _)| w.eq_ignore_ascii_case(word)) {
+        hidden.push((word.to_string(), with.to_string()));
+        // Longest first, so a name that contains another is replaced whole.
+        hidden.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     }
 }
 
 /// Keeps this PC's user name out of every folder path in the log, wherever
 /// the folder is: profile folders are not always under C:\Users.
 pub fn hide_user(name: &str) {
-    if let (Some(pattern), Ok(mut users)) = (user_in_paths(name), USERS.lock()) {
+    if let Some(pattern) = user_in_paths(name) {
+        let mut users = USERS.locked();
         if !users.iter().any(|u| u.as_str() == pattern.as_str()) {
             users.push(pattern);
         }
@@ -428,7 +433,7 @@ pub fn open_file(dir: &Path, started: &str) {
     opened.write(&header);
     // Holding the file's lock from before the catch-up until the file is in
     // place: a line logged meanwhile waits, and is then written once.
-    let Ok(mut file) = FILE.lock() else { return };
+    let mut file = FILE.locked();
     for line in recent() {
         opened.write(&format_line(&line));
     }
@@ -436,7 +441,7 @@ pub fn open_file(dir: &Path, started: &str) {
 }
 
 pub fn file_path() -> Option<PathBuf> {
-    FILE.lock().ok()?.as_ref().map(|f| f.dir.join(FILE_NAME))
+    FILE.locked().as_ref().map(|f| f.dir.join(FILE_NAME))
 }
 
 // -------------------------------------------------------------- logging ---
@@ -456,19 +461,17 @@ fn push(level: &'static str, scope: &str, message: String) {
     eprintln!("[{}] {}: {}", line.level, line.scope, line.message);
     {
         // The file's lock is taken first and held over both steps (see open_file).
-        let mut file = FILE.lock().ok();
-        // Numbered under the lock, so a snapshot holds exactly the lines up to its number.
-        match BUF.lock() {
-            Ok(mut buf) => {
-                line.seq = next_seq();
-                if buf.len() >= MAX_LINES {
-                    buf.pop_front();
-                }
-                buf.push_back(line.clone());
+        let mut file = FILE.locked();
+        {
+            // Numbered under the lock, so a snapshot holds exactly the lines up to its number.
+            let mut buf = BUF.locked();
+            line.seq = next_seq();
+            if buf.len() >= MAX_LINES {
+                buf.pop_front();
             }
-            Err(_) => line.seq = next_seq(),
+            buf.push_back(line.clone());
         }
-        if let Some(file) = file.as_mut().and_then(|f| f.as_mut()) {
+        if let Some(file) = file.as_mut() {
             file.write(&format_line(&line));
         }
     }
@@ -523,13 +526,11 @@ pub fn log_panics() {
 }
 
 pub fn recent() -> Vec<LogLine> {
-    BUF.lock().map(|b| b.iter().cloned().collect()).unwrap_or_default()
+    BUF.locked().iter().cloned().collect()
 }
 
 pub fn clear() {
-    if let Ok(mut b) = BUF.lock() {
-        b.clear();
-    }
+    BUF.locked().clear();
 }
 
 #[cfg(test)]
@@ -538,6 +539,28 @@ mod tests {
 
     fn clean(text: &str) -> String {
         redact_with(text, &[])
+    }
+
+    /// Run by itself (`cargo test a_fault_while_the_hidden`): as 2.5 was, it
+    /// left the words unhidden for every test after it.
+    #[test]
+    fn a_fault_while_the_hidden_words_are_held_doesnt_stop_them_being_hidden() {
+        hide("quietlyhidden_name", "<name>");
+        hide_user("quietlyhidden_user");
+        let _ = std::thread::spawn(|| {
+            let _held = HIDDEN.lock();
+            let _too = USERS.lock();
+            panic!("a fault");
+        })
+        .join();
+        assert!(HIDDEN.is_poisoned() && USERS.is_poisoned());
+        // 2.5 hid nothing by name from here on: the sign-in name and the
+        // PC's user name went into the log as they were.
+        let line = redact(r"signed in as quietlyhidden_name, from C:\Users\quietlyhidden_user\AppData");
+        assert!(!line.contains("quietlyhidden_name") && !line.contains("quietlyhidden_user"), "{line}");
+        // And new words are still taken.
+        hide("anotherhidden_name", "<name>");
+        assert!(!redact("anotherhidden_name here").contains("anotherhidden_name"));
     }
 
     #[test]
@@ -643,7 +666,7 @@ mod tests {
         // a sign-in name that is an everyday word is not registered at all
         hide("Steam", "account …0002");
         hide("st", "account …0003");
-        assert!(!HIDDEN.lock().unwrap().iter().any(|(w, _)| w.eq_ignore_ascii_case("steam") || w == "st"));
+        assert!(!HIDDEN.locked().iter().any(|(w, _)| w.eq_ignore_ascii_case("steam") || w == "st"));
         assert_eq!(label("76561197960265729"), "account …5729");
         assert_eq!(label(""), "account");
     }

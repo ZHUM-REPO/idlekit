@@ -3,11 +3,21 @@
 // Nothing here talks to Steam, and no money or item is real.
 //
 //   ?cs2search=other   the search answers in another currency than the wallet's
+//   ?cs2search=gap     sixty results, one of the first fifty left out as unreadable
 //   ?cs2facets=down    Steam's list of filters can't be read
 //   ?cs2buy=confirm    purchases wait to be confirmed (twice asked, then done)
 //   ?cs2buy=refuse     Steam refuses purchases
+//   ?cs2buy=lost       purchases and orders go through, and no answer comes back
+//   ?cs2buy=hiccup     purchases wait to be confirmed, and the first ask in between gets no answer
 //   ?cs2wallet=<cents> what the wallet holds (2500)
 //   ?cs2trade=refuse   Steam refuses sending and accepting offers
+//   ?cs2trade=lost     offers are sent and accepted, and no answer comes back
+//   ?cs2book=fail1     an item's order book can't be read the first time it is asked for
+//   ?cs2book=fail2     ... nor the second time, after a first that could
+//   ?cs2buyer=down     the wallet can't be read
+//   ?cs2cancel=lost    cancelling an order goes through, and no answer comes back
+//   ?cs2mine=slow      the account's listings and orders take a while to be read
+//   ?cs2unread=<n>     the account has n listings more than IdleKit reads
 import { tagName } from "./cs2";
 import { US_DOLLAR_WALLET, buyerPays, sellerReceives } from "./format";
 import type {
@@ -348,6 +358,7 @@ export function cs2Mock(params: URLSearchParams, me: string): { handlers: Handle
       { listingId: "7002", hashName: "USP-S | Cortex (Field-Tested)", name: "USP-S | Cortex (Field-Tested)", iconUrl: art("USP-S | Cortex", "d32ce6"), color: "d32ce6", buyerPays: 690, youReceive: 600, currency: 1, status: "pending", created: Date.now() / 1000 - 600 },
     ],
     orders: [{ orderId: "8001", hashName: "Gallery Case", name: "Gallery Case", iconUrl: art("Gallery Case", "b0c3d9"), color: "b0c3d9", price: 48, quantity: 5, remaining: 4, currency: 1 }],
+    unread: Number(params.get("cs2unread") ?? 0),
   };
   const orders = new Map<string, Cs2OrderStatus>();
   let confirmations = 0;
@@ -412,17 +423,27 @@ export function cs2Mock(params: URLSearchParams, me: string): { handlers: Handle
     ],
   };
   const refuseTrade = params.get("cs2trade") === "refuse";
+  const loseTrade = params.get("cs2trade") === "lost";
+  /** How often each item's order book was asked for. */
+  const booksAsked = new Map<string, number>();
 
   /** Steam's answer to a purchase, by the preview's scenario. */
   const answer = (confirmation: string | null, done: () => Cs2Bought): Cs2Bought => {
-    const none: Cs2Bought = { ok: false, needsConfirmation: false, confirmationId: null, orderId: null, message: "", balance: null };
+    const none: Cs2Bought = { ok: false, needsConfirmation: false, confirmationId: null, orderId: null, message: "", balance: null, unsure: false };
+    const lost: Cs2Bought = { ...none, unsure: true, message: "No answer came from Steam: timed out" };
     if (buying === "refuse") return { ...none, message: "The listing you tried to purchase is no longer available." };
-    if (buying === "confirm") {
+    if (buying === "lost") {
+      done();
+      return lost;
+    }
+    if (buying === "confirm" || buying === "hiccup") {
       if (!confirmation) {
         confirmations = 0;
         return { ...none, needsConfirmation: true, confirmationId: "8817263544" };
       }
-      if (++confirmations < 2) return { ...none, needsConfirmation: true, confirmationId: confirmation };
+      confirmations++;
+      if (buying === "hiccup" && confirmations === 1) return lost;
+      if (confirmations < (buying === "hiccup" ? 3 : 2)) return { ...none, needsConfirmation: true, confirmationId: confirmation };
     }
     return done();
   };
@@ -470,10 +491,25 @@ export function cs2Mock(params: URLSearchParams, me: string): { handlers: Handle
       found.sort((a, b) =>
         q.sort === 1 ? a.name.localeCompare(b.name) * up : q.sort === 2 ? (a.listings - b.listings) * up : q.sort === 3 ? ((a.price ?? 0) - (b.price ?? 0)) * up : b.rank - a.rank,
       );
+      if (params.get("cs2search") === "gap" && found.length > 0) {
+        // Sixty results, fifty to a page, and one of the first fifty is one the app can't read (Steam sent no description for it).
+        const many = Array.from({ length: 60 }, (_, i) => ({ ...found[i % found.length], id: `gap-${i}`, name: `${found[i % found.length].name} #${i + 1}` }));
+        const page = many.slice(q.start, q.start + q.count);
+        return {
+          total: many.length,
+          start: q.start,
+          received: page.length,
+          results: page.filter((h) => h.id !== "gap-7").map(({ rank: _rank, ...hit }) => hit),
+          inDescriptions: false,
+          walletCurrency: 1,
+        };
+      }
+      const page = found.slice(q.start, q.start + q.count);
       return {
         total: found.length,
         start: q.start,
-        results: found.slice(q.start, q.start + q.count).map(({ rank: _rank, ...hit }) => hit),
+        received: page.length,
+        results: page.map(({ rank: _rank, ...hit }) => hit),
         inDescriptions: q.descriptions && words !== "",
         walletCurrency: 1,
       };
@@ -489,7 +525,7 @@ export function cs2Mock(params: URLSearchParams, me: string): { handlers: Handle
       await delay(500);
       const t = byId(id);
       if (!t) throw "Steam gave no answer for this item's listings, three times in a row. Try again in a moment";
-      if (t.commodity) return { total: 1, start: 0, more: true, listings: [], facets: [] };
+      if (t.commodity) return { total: 1, start: 0, more: true, received: 0, listings: [], facets: [] };
       const all = market(t);
       const f = (filters ?? {}) as Record<string, string[]>;
       const shown = all.filter((l) => (!f.Exterior?.length || f.Exterior.includes(l.exterior)) && (!f.Quality?.length || f.Quality.includes(l.quality)));
@@ -506,6 +542,7 @@ export function cs2Mock(params: URLSearchParams, me: string): { handlers: Handle
         total: shown.length,
         start,
         more: start + 20 < shown.length,
+        received: shown.slice(start, start + 20).length,
         listings: shown.slice(start, start + 20).map(({ exterior: _e, quality: _q, ...l }) => l),
         facets: [...tally("Exterior", "Exterior", (l) => l.exterior), ...tally("Quality", "Category", (l) => l.quality)],
       };
@@ -531,6 +568,9 @@ export function cs2Mock(params: URLSearchParams, me: string): { handlers: Handle
     },
     cs2_book: async ({ hashName }) => {
       await delay(350);
+      const nth = (booksAsked.get(hashName) ?? 0) + 1;
+      booksAsked.set(hashName, nth);
+      if (params.get("cs2book") === `fail${nth}`) throw "Steam says there were too many requests. Wait a minute, then try again";
       return depthOf(hashName);
     },
     cs2_history: async ({ hashName }) => {
@@ -540,6 +580,7 @@ export function cs2Mock(params: URLSearchParams, me: string): { handlers: Handle
     },
     cs2_buyer: async (): Promise<Cs2Buyer> => {
       await delay(250);
+      if (params.get("cs2buyer") === "down") throw "Steam answered with a page instead of the wallet";
       return { currency: 1, balance, country: "US", needsBilling: false, hasBilling: false, confirmation: buying === "confirm" ? 2 : 0, taxPercent: 0, wallet: US_DOLLAR_WALLET };
     },
     cs2_buy_listing: async ({ listing, confirmation }): Promise<Cs2Bought> => {
@@ -555,7 +596,7 @@ export function cs2Mock(params: URLSearchParams, me: string): { handlers: Handle
           }
         }
         balance -= total;
-        return { ok: true, needsConfirmation: false, confirmationId: null, orderId: null, message: "", balance };
+        return { ok: true, needsConfirmation: false, confirmationId: null, orderId: null, message: "", balance, unsure: false };
       });
     },
     cs2_buy_order: async ({ hashName, priceEach, quantity, confirmation }): Promise<Cs2Bought> => {
@@ -573,7 +614,7 @@ export function cs2Mock(params: URLSearchParams, me: string): { handlers: Handle
           bought: fills ? quantity : 0,
           paidText: fills ? `$${((d!.lowestSell! * quantity) / 100).toFixed(2)}` : "",
         });
-        return { ok: true, needsConfirmation: false, confirmationId: null, orderId, message: "", balance: null };
+        return { ok: true, needsConfirmation: false, confirmationId: null, orderId, message: "", balance: null, unsure: false };
       });
     },
     cs2_order_status: async ({ orderId }) => {
@@ -585,14 +626,18 @@ export function cs2Mock(params: URLSearchParams, me: string): { handlers: Handle
     cs2_cancel_order: async ({ orderId }) => {
       await delay(400);
       mine.orders = mine.orders.filter((o) => o.orderId !== orderId);
+      if (params.get("cs2cancel") === "lost") throw "POST steamcommunity.com/market/cancelbuyorder/: the connection was lost";
     },
+    // As Steam answers: with what there was when it was asked, however long the answer takes.
     cs2_mine: async () => {
-      await delay(450);
-      return structuredClone(mine);
+      const now = structuredClone(mine);
+      await delay(params.get("cs2mine") === "slow" ? 1800 : 450);
+      return now;
     },
     cs2_inventory: async () => {
+      const now = structuredClone(inventory);
       await delay(500);
-      return structuredClone(inventory);
+      return now;
     },
     cs2_sell: async ({ items }): Promise<SellOutcome[]> => {
       await delay(600);
@@ -611,7 +656,7 @@ export function cs2Mock(params: URLSearchParams, me: string): { handlers: Handle
           status: "pending",
           created: Date.now() / 1000,
         });
-        return { assetId: it.assetId, ok: true, needsConfirmation: true, message: "" };
+        return { assetId: it.assetId, ok: true, needsConfirmation: true, message: "", unsure: false };
       });
     },
 
@@ -637,6 +682,7 @@ export function cs2Mock(params: URLSearchParams, me: string): { handlers: Handle
           byEmail: false,
           message:
             "There was an error sending your trade offer. Please try again later. (15) Usually this means the other player can't trade right now, their inventory is full, or the trade link is no longer good.",
+          unsure: false,
         };
       const id = String(6100 + offers.sent.length);
       const pick = (refs: AssetRef[], from: Cs2Item[]) => refs.map((r) => from.find((i) => i.assetId === r.assetId)).filter((i): i is Cs2Item => !!i).map(tradeItem);
@@ -656,14 +702,17 @@ export function cs2Mock(params: URLSearchParams, me: string): { handlers: Handle
         heldUntil: 0,
       };
       offers.sent.unshift(sent);
-      return { ok: true, offerId: id, needsConfirmation: needs, byEmail: false, message: "" };
+      if (loseTrade) return { ok: false, offerId: null, needsConfirmation: false, byEmail: false, message: "No answer came from Steam: timed out", unsure: true };
+      return { ok: true, offerId: id, needsConfirmation: needs, byEmail: false, message: "", unsure: false };
     },
     trade_accept: async ({ offerId }): Promise<TradeOutcome> => {
       await delay(800);
-      if (refuseTrade) return { ok: false, offerId: null, needsConfirmation: false, byEmail: false, message: "This trade offer is no longer valid. (28) Usually this means the offer has already been answered." };
+      if (refuseTrade)
+        return { ok: false, offerId: null, needsConfirmation: false, byEmail: false, message: "This trade offer is no longer valid. (28) Usually this means the offer has already been answered.", unsure: false };
       const offer = offers.received.find((o) => o.id === offerId);
       offers.received = offers.received.filter((o) => o.id !== offerId);
-      return { ok: true, offerId: null, needsConfirmation: (offer?.give.length ?? 0) > 0, byEmail: false, message: "" };
+      if (loseTrade) return { ok: false, offerId: null, needsConfirmation: false, byEmail: false, message: "No answer came from Steam: timed out", unsure: true };
+      return { ok: true, offerId: null, needsConfirmation: (offer?.give.length ?? 0) > 0, byEmail: false, message: "", unsure: false };
     },
     trade_withdraw: async ({ offerId }) => {
       await delay(400);

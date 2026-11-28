@@ -278,12 +278,12 @@ pub async fn owned_games_web(http: &reqwest::Client, access_token: &str, steam_i
         .iter()
         .filter_map(|g| {
             Some(OwnedGame {
-                appid: g.get("appid")?.as_u64()? as u32,
+                appid: u32::try_from(g.get("appid")?.as_u64()?).ok()?,
                 name: g.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-                playtime_minutes: g.get("playtime_forever").and_then(Value::as_u64).unwrap_or(0) as u32,
+                playtime_minutes: g.get("playtime_forever").and_then(Value::as_u64).map_or(0, |m| u32::try_from(m).unwrap_or(u32::MAX)),
                 icon_hash: g.get("img_icon_url").and_then(Value::as_str).unwrap_or("").to_string(),
                 has_stats: g.get("has_community_visible_stats").and_then(Value::as_bool).unwrap_or(false),
-                last_played: g.get("rtime_last_played").and_then(Value::as_u64).unwrap_or(0) as u32,
+                last_played: g.get("rtime_last_played").and_then(Value::as_u64).and_then(|t| u32::try_from(t).ok()).unwrap_or(0),
             })
         })
         .collect())

@@ -2,6 +2,7 @@
 //! auto-idle, playtime booster, card farming, unlocker) registers a "source"
 //! on a game; the game keeps running until no source holds it.
 //! Backend: local accounts -> steam-helper processes; direct accounts -> CM.
+use crate::sync::Locked;
 use crate::logbus;
 use crate::state::App;
 use anyhow::Result;
@@ -66,8 +67,7 @@ fn boost_reached(now: i64, started_at: i64, boost_started_at: Option<i64>, targe
 impl Idler {
     pub fn snapshot(&self, steam_id: &str) -> Vec<IdleGame> {
         self.accounts
-            .lock()
-            .unwrap()
+            .locked()
             .get(steam_id)
             .map(|m| {
                 m.iter()
@@ -85,7 +85,7 @@ impl Idler {
     }
 
     pub fn all(&self) -> Vec<IdleSnapshot> {
-        let ids: Vec<String> = self.accounts.lock().unwrap().keys().cloned().collect();
+        let ids: Vec<String> = self.accounts.locked().keys().cloned().collect();
         ids.into_iter()
             .map(|id| IdleSnapshot { games: self.snapshot(&id), steam_id: id })
             .collect()
@@ -100,8 +100,7 @@ impl Idler {
 
     pub fn appids(&self, steam_id: &str) -> Vec<u32> {
         self.accounts
-            .lock()
-            .unwrap()
+            .locked()
             .get(steam_id)
             .map(|m| m.keys().copied().collect())
             .unwrap_or_default()
@@ -109,8 +108,7 @@ impl Idler {
 
     pub fn appids_with_source(&self, steam_id: &str, source: &str) -> Vec<u32> {
         self.accounts
-            .lock()
-            .unwrap()
+            .locked()
             .get(steam_id)
             .map(|m| {
                 m.iter()
@@ -123,11 +121,11 @@ impl Idler {
 
     /// True if any account is idling this app (helpers are per-app, not per-account).
     pub fn anyone_idling(&self, appid: u32) -> bool {
-        self.accounts.lock().unwrap().values().any(|m| m.contains_key(&appid))
+        self.accounts.locked().values().any(|m| m.contains_key(&appid))
     }
 
     fn add_entry(&self, steam_id: &str, appid: u32, name: &str, source: &str, target: Option<u32>) {
-        let mut all = self.accounts.lock().unwrap();
+        let mut all = self.accounts.locked();
         let map = all.entry(steam_id.to_string()).or_default();
         let e = map.entry(appid).or_insert_with(|| Entry {
             name: name.to_string(),
@@ -149,7 +147,7 @@ impl Idler {
         // Names are looked up with the idler's lock let go: the lookup takes locks of its own.
         let names: Vec<(u32, String)> = self.appids(steam_id).into_iter().map(|appid| (appid, name_of(appid))).collect();
         let changed = {
-            let mut all = self.accounts.lock().unwrap();
+            let mut all = self.accounts.locked();
             let Some(map) = all.get_mut(steam_id) else { return };
             let mut changed = false;
             for (appid, name) in names {
@@ -167,7 +165,7 @@ impl Idler {
 
     /// Take back games that were just registered but never started.
     fn forget(&self, steam_id: &str, appids: &[u32]) {
-        if let Some(map) = self.accounts.lock().unwrap().get_mut(steam_id) {
+        if let Some(map) = self.accounts.locked().get_mut(steam_id) {
             for appid in appids {
                 map.remove(appid);
             }
@@ -254,7 +252,7 @@ impl Idler {
     /// and stop the games nothing else is holding.
     pub async fn stop(&self, app: &App, steam_id: &str, appids: &[u32], source: Option<&str>) -> Result<()> {
         let removed: Vec<u32> = {
-            let mut all = self.accounts.lock().unwrap();
+            let mut all = self.accounts.locked();
             let Some(map) = all.get_mut(steam_id) else { return Ok(()) };
             let mut removed = Vec::new();
             for appid in appids {
@@ -282,7 +280,7 @@ impl Idler {
         if mode == "direct" {
             app.cm.set_games(steam_id, self.appids(steam_id)).await?;
         } else {
-            let keep: Vec<u32> = app.ach_open.lock().unwrap().iter().copied().collect();
+            let keep: Vec<u32> = app.ach_open.locked().iter().copied().collect();
             for appid in removed {
                 if !keep.contains(&appid) && !self.anyone_idling(appid) {
                     app.helpers.stop(appid).await;
@@ -305,7 +303,7 @@ impl Idler {
     pub fn on_helper_exit(&self, appid: u32) {
         let mut affected = Vec::new();
         {
-            let mut all = self.accounts.lock().unwrap();
+            let mut all = self.accounts.locked();
             for (sid, map) in all.iter_mut() {
                 if let Some(e) = map.remove(&appid) {
                     affected.push((sid.clone(), e.name));
@@ -322,7 +320,7 @@ impl Idler {
     pub async fn tick(&self, app: &App) {
         let now = now_ms();
         let due: Vec<(String, u32, String)> = {
-            let all = self.accounts.lock().unwrap();
+            let all = self.accounts.locked();
             all.iter()
                 .flat_map(|(sid, map)| {
                     map.iter().filter_map(move |(appid, e)| {

@@ -5,6 +5,7 @@
 //! A file is named `<kind>_<id>_<mark>.<ext>`, where the mark is a short hash
 //! of the address it came from. That is how a picture that has since changed
 //! at the source (a new avatar) is told apart from the copy on disk.
+use crate::sync::Locked;
 use crate::logbus;
 use crate::net::Logged;
 use serde::{Deserialize, Serialize};
@@ -203,7 +204,7 @@ impl Pictures {
     }
 
     fn with_known<R>(&self, f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> R {
-        let mut guard = self.known.lock().unwrap();
+        let mut guard = self.known.locked();
         let known = guard.get_or_insert_with(|| {
             let mut map = HashMap::new();
             for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
@@ -218,7 +219,7 @@ impl Pictures {
     }
 
     fn with_none<R>(&self, f: impl FnOnce(&mut HashMap<String, i64>) -> R) -> R {
-        let mut guard = self.none.lock().unwrap();
+        let mut guard = self.none.locked();
         let none = guard.get_or_insert_with(|| {
             std::fs::read(self.dir.join(NONE_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
         });
@@ -305,7 +306,7 @@ impl Pictures {
     /// Counts one fetch, and makes sure a line about the whole run reaches the
     /// log once it has gone quiet.
     fn count(&self, outcome: Result<usize, &str>) {
-        let mut tally = self.tally.lock().unwrap();
+        let mut tally = self.tally.locked();
         match outcome {
             Ok(bytes) => {
                 tally.saved += 1;
@@ -325,7 +326,7 @@ impl Pictures {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(QUIET).await;
-                let mut tally = shared.lock().unwrap();
+                let mut tally = shared.locked();
                 if tally.last_at.is_some_and(|at| at.elapsed() < QUIET) {
                     continue;
                 }
@@ -393,7 +394,7 @@ impl Pictures {
             return (!c.none).then(|| c.file.clone());
         }
         let old = have.map(|c| c.file);
-        let recently_failed = self.failed.lock().unwrap().get(&name).is_some_and(|at| at.elapsed() < RETRY_AFTER);
+        let recently_failed = self.failed.locked().get(&name).is_some_and(|at| at.elapsed() < RETRY_AFTER);
         if recently_failed {
             return old;
         }
@@ -410,7 +411,7 @@ impl Pictures {
             match self.download(http, url).await {
                 Ok(bytes) => {
                     if let Some(file) = self.store(&ask.kind, &ask.id, &mark_of(url), &bytes) {
-                        self.failed.lock().unwrap().remove(&name);
+                        self.failed.locked().remove(&name);
                         self.remember_none(&name, false);
                         self.count(Ok(bytes.len()));
                         return Some(file);
@@ -429,7 +430,7 @@ impl Pictures {
             self.remember_none(&name, true);
             return None;
         }
-        self.failed.lock().unwrap().insert(name, Instant::now());
+        self.failed.locked().insert(name, Instant::now());
         self.count(Err(&why));
         old
     }

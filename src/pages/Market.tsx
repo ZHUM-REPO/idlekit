@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Callout, Empty, Modal, PageHeader, Pill, Select, Tabs, TextInput, cx, inputClass } from "../components/ui";
 import { api } from "../lib/api";
 import { HiddenNotice } from "../components/HiddenNotice";
-import { money, sellerReceives, suggestPrice, timeOfDay } from "../lib/format";
+import { money, sellerReceives, suggestPrice, timeOfDay, typedNumber } from "../lib/format";
 import { useAppIds, useHiding } from "../lib/hidden";
 import { useKept, useView } from "../lib/kept";
 import { useMarket, useMarketStore, waiting } from "../lib/market";
@@ -60,7 +60,8 @@ export function MarketPage() {
               ]}
             />
           </div>
-          {tab === "inventory" ? <Inventory account={account} /> : <Listings account={account} />}
+          {/* Each account starts afresh: a price typed for one account's item is not one for another account's item of the same name. */}
+          {tab === "inventory" ? <Inventory key={account.steamId} account={account} /> : <Listings key={account.steamId} account={account} />}
         </>
       )}
     </div>
@@ -206,8 +207,11 @@ function SortHead({
 /** A price typed in a Buyer pays box, in minor units: `undefined` when nothing is typed, `null` when what is typed isn't a price. */
 function typedCents(text: string | undefined): number | null | undefined {
   if (text === undefined || text.trim() === "") return undefined;
-  const v = Math.round(Number(text.replace(",", ".")) * 100);
-  return Number.isFinite(v) && v > 0 ? v : null;
+  // Digits with up to two decimals, and nothing else: not "0x10" (16) or "1e3" (1000).
+  const typed = typedNumber(text, 2);
+  const v = typed === null ? NaN : Math.round(typed * 100);
+  // No more than a listing's price can be written in (32 bits of minor units).
+  return Number.isFinite(v) && v > 0 && v < 4e9 ? v : null;
 }
 
 function Inventory({ account }: { account: Account }) {
@@ -215,7 +219,7 @@ function Inventory({ account }: { account: Account }) {
   const settings = useApp((s) => s.settings)!;
   const market = settings.market;
   const checking = useApp((s) => s.marketProgress?.task === "prices");
-  const { items, itemsLoading: loading, prices, wallet } = useMarket(account.steamId);
+  const { items, itemsLoading: loading, prices, wallet, walletKnown } = useMarket(account.steamId);
   const currency = wallet.currency;
   const [qty, setQty] = useState<Record<string, number>>({});
   const [price, setPrice] = useState<Record<string, string>>({});
@@ -378,7 +382,9 @@ function Inventory({ account }: { account: Account }) {
     return typed !== undefined ? typed : suggested(i);
   };
 
-  const sellable = shown.filter((i) => selected.has(i.marketHashName) && qtyOf(i) > 0 && priceOf(i));
+  // Nothing is listed, and no amount written out as money, before Steam has said which currency the wallet is in.
+  const ready = shown.filter((i) => selected.has(i.marketHashName) && qtyOf(i) > 0 && priceOf(i));
+  const sellable = walletKnown ? ready : [];
   const totalBuyer = sellable.reduce((n, i) => n + (priceOf(i) ?? 0) * qtyOf(i), 0);
   const totalYou = sellable.reduce((n, i) => n + sellerReceives(priceOf(i) ?? 0, wallet) * qtyOf(i), 0);
 
@@ -581,7 +587,9 @@ function Inventory({ account }: { account: Account }) {
                         className={cx(inputClass, "num h-7.5 w-20 text-right")}
                       />
                     </td>
-                    <td className="num px-4 py-2 text-right">{each ? money(sellerReceives(each, wallet), currency) : none}</td>
+                    <td className="num px-4 py-2 text-right" title={each && !walletKnown ? "Your wallet's currency isn't known yet" : undefined}>
+                      {each ? (walletKnown ? money(sellerReceives(each, wallet), currency) : "—") : none}
+                    </td>
                   </tr>
                 );
               })}
@@ -595,6 +603,14 @@ function Inventory({ account }: { account: Account }) {
         </div>
       )}
 
+      {!walletKnown && ready.length > 0 && (
+        <div className="sticky bottom-4 mt-4 flex items-center gap-4 rounded-xl border border-line-strong bg-panel px-4 py-3 text-[13px] shadow-2xl">
+          <span>
+            Steam hasn't said yet which currency your wallet is in, so nothing can be listed for now. It comes with the first prices: press <b>Refresh prices</b>{" "}
+            if none are on their way.
+          </span>
+        </div>
+      )}
       {sellable.length > 0 && (
         <div className="sticky bottom-4 mt-4 flex items-center gap-4 rounded-xl border border-line-strong bg-panel px-4 py-3 shadow-2xl">
           <span className="text-[13px]">
@@ -640,11 +656,15 @@ function Inventory({ account }: { account: Account }) {
                   if (r) {
                     const ok = r.filter((x) => x.ok).length;
                     const conf = r.filter((x) => x.needsConfirmation).length;
+                    // Sent, with no answer back: not "not listed".
+                    const unsure = r.filter((x) => x.unsure).length;
                     useApp
                       .getState()
                       .toast(
-                        `Listed ${ok} of ${r.length}${conf ? `; confirm ${conf} in the Steam Mobile app` : ""}`,
-                        ok === r.length ? "ok" : "error",
+                        `Listed ${ok} of ${r.length}${conf ? `; confirm ${conf} in the Steam Mobile app` : ""}${
+                          unsure ? `; ${unsure} got no answer from Steam and may be listed all the same: look under My listings` : ""
+                        }`,
+                        ok === r.length ? "ok" : ok + unsure === r.length ? "info" : "error",
                       );
                     // What was listed leaves the inventory and joins the listings.
                     void load();
@@ -721,12 +741,11 @@ function Listings({ account }: { account: Account }) {
               setBusy(true);
               const n = await run(null, () => api.removeListings(account.steamId, [...selected]));
               setBusy(false);
-              if (n !== undefined) {
-                useApp.getState().toast(`Removed ${n} listing(s)`, "ok");
-                void load();
-                // What was taken off the market is back in the inventory.
-                if (n > 0) void useMarketStore.getState().loadInventory(account.steamId);
-              }
+              if (n !== undefined) useApp.getState().toast(`Removed ${n} listing(s)`, "ok");
+              // Read again either way: a removal that failed halfway, or went through without an answer, still took listings off.
+              void load();
+              // What was taken off the market is back in the inventory.
+              if (n === undefined || n > 0) void useMarketStore.getState().loadInventory(account.steamId);
             }}
           >
             Remove {selected.size || ""} selected
