@@ -422,6 +422,13 @@ export function useActiveAccount(): Account | null {
   return useApp((s) => s.accounts.find((a) => a.steamId === s.activeId) ?? null);
 }
 
+/** Each game's name by its number, for looking names up without going through the list each time. As in the list: the first of a number counts. */
+export function namesByAppid(games: GameEntry[] | undefined): Map<number, string> {
+  const names = new Map<number, string>();
+  for (const g of games ?? []) if (!names.has(g.appid)) names.set(g.appid, g.name);
+  return names;
+}
+
 /** Load an account's games once, for pages that only need names. */
 export function useEnsureGames(steamId: string | undefined) {
   const has = useApp((s) => (steamId ? !!s.games[steamId] : true));

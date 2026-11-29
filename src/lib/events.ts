@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { create } from "zustand";
 import { api } from "./api";
+import { clockTime, localDate } from "./format";
 import type { EventList, SteamEvent } from "./types";
 
 const HOUR = 60 * 60_000;
@@ -152,12 +153,12 @@ export function countdown(e: SteamEvent, now: number): Countdown | null {
 }
 
 export function clock(ts: number): string {
-  return new Date(ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return clockTime(ts);
 }
 
 /** "Dec 17", or with the weekday: "Thu, Dec 17". */
 export function shortDay(ts: number, weekday = false): string {
-  return new Date(ts).toLocaleDateString([], { month: "short", day: "numeric", ...(weekday ? { weekday: "short" } : {}) });
+  return localDate(weekday ? "weekday" : "shortDay", { month: "short", day: "numeric", ...(weekday ? { weekday: "short" } : {}) }, ts);
 }
 
 /** "Dec 17 – Jan 4", in local time: the days the event is on where IdleKit runs. */
@@ -175,7 +176,7 @@ export function length(e: SteamEvent): string {
 
 /** "December 2026": the month the event starts in, local time. */
 export function monthOf(ts: number): string {
-  return new Date(ts).toLocaleDateString([], { month: "long", year: "numeric" });
+  return localDate("month", { month: "long", year: "numeric" }, ts);
 }
 
 /** When the list was read, for the page: "today at 12:00 AM", "Nov 26 at 9:14 PM". */

@@ -1,14 +1,15 @@
 import { ArrowDown, ArrowUp, ArrowUpDown, RefreshCw, Search, Tag, Trash } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Callout, Empty, Modal, PageHeader, Pill, Select, Tabs, TextInput, cx, inputClass } from "../components/ui";
 import { api } from "../lib/api";
 import { HiddenNotice } from "../components/HiddenNotice";
+import { MoreRows, useRowLimit } from "../components/MoreRows";
 import { money, sellerReceives, suggestPrice, timeOfDay, typedNumber } from "../lib/format";
 import { useAppIds, useHiding } from "../lib/hidden";
 import { useKept, useView } from "../lib/kept";
 import { useMarket, useMarketStore, waiting } from "../lib/market";
 import { useActiveAccount, useApp, useEnsureGames } from "../lib/store";
-import type { Account, InvItem, MarketSortColumn, ViewSettings } from "../lib/types";
+import type { Account, InvItem, MarketSettings, MarketSortColumn, PriceInfo, ViewSettings, Wallet } from "../lib/types";
 
 const CLASS_LABEL: Record<InvItem["class"], string> = {
   card: "Trading card",
@@ -214,6 +215,127 @@ function typedCents(text: string | undefined): number | null | undefined {
   return Number.isFinite(v) && v > 0 && v < 4e9 ? v : null;
 }
 
+/**
+ * One item's row. A row is drawn again only when something of its own
+ * changes (its price arriving, its tick, a number typed in it): with a
+ * thousand items, one price coming in is one row's work, not a thousand's.
+ */
+const ItemRow = memo(function ItemRow({
+  item: i,
+  p,
+  selected: sel,
+  qty,
+  typed,
+  checking,
+  wallet,
+  walletKnown,
+  market,
+  onToggle,
+  onQty,
+  onPrice,
+}: {
+  item: InvItem;
+  p: PriceInfo | undefined;
+  selected: boolean;
+  /** How many of it to sell. */
+  qty: number;
+  /** What is typed in its Buyer pays box, if anything. */
+  typed: string | undefined;
+  checking: boolean;
+  wallet: Wallet;
+  walletKnown: boolean;
+  market: MarketSettings;
+  onToggle: (name: string) => void;
+  onQty: (item: InvItem, typed: string) => void;
+  onPrice: (name: string, typed: string) => void;
+}) {
+  const currency = wallet.currency;
+  // The price to ask, as typed; else by the strategy in the settings, so a change there shows at once.
+  const ask = p ? suggestPrice(wallet, p.lowestSell, p.highestBuy, market) : null;
+  const own = typedCents(typed);
+  const each = own !== undefined ? own : ask;
+  // No price yet: on its way while prices are being checked.
+  const none = !p && checking ? "…" : "—";
+  const about = p
+    ? (p.problem ??
+      (p.lowestSell === null && p.highestBuy === null
+        ? "Nobody is selling or buying this right now"
+        : `Checked at ${timeOfDay(p.checkedAt)}`))
+    : checking
+      ? "Its price is on the way"
+      : undefined;
+  // The price came from the market's search, which tells no
+  // buy orders: those take a request of the item's own.
+  const noOffers = !!p && waiting(p);
+  const aboutOffers = noOffers
+    ? checking
+      ? "Its buy orders are on the way"
+      : "Its buy orders haven't been read yet"
+    : p && !p.problem && p.offersAt < p.checkedAt
+      ? `Buy orders as read at ${timeOfDay(p.offersAt)}`
+      : about;
+  return (
+    <tr className={cx("border-t border-line first:border-t-0", sel && "bg-raised/50")}>
+      <td className="px-4 py-2">
+        <input
+          type="checkbox"
+          checked={sel}
+          onChange={() => onToggle(i.marketHashName)}
+          aria-label={`Select ${i.name}`}
+          className="size-4 accent-[var(--ink)]"
+        />
+      </td>
+      <td className="py-2">
+        <div className="flex items-center gap-3">
+          {i.iconUrl ? (
+            <img src={i.iconUrl} alt="" loading="lazy" decoding="async" className="size-9 flex-none rounded bg-well object-contain" />
+          ) : (
+            <span className="size-9 flex-none rounded bg-well" aria-hidden="true" />
+          )}
+          <div className="min-w-0">
+            <div className="truncate">{i.name}</div>
+            <div className="truncate text-[12px] text-faint">
+              {CLASS_LABEL[i.class]}
+              {i.game ? `, ${i.game}` : ""}
+            </div>
+          </div>
+        </div>
+      </td>
+      <td className="num px-3 py-2 text-right text-muted">{i.count}</td>
+      <td className="px-3 py-2 text-right">
+        <input
+          aria-label={`How many ${i.name} to sell`}
+          type="number"
+          min={0}
+          max={i.count}
+          value={qty}
+          onChange={(e) => onQty(i, e.target.value)}
+          className={cx(inputClass, "num h-7.5 w-16 text-right")}
+        />
+      </td>
+      <td className="num px-3 py-2 text-right text-muted" title={about}>
+        {p ? money(p.lowestSell, currency) : none}
+      </td>
+      <td className="num px-3 py-2 text-right text-muted" title={aboutOffers}>
+        {noOffers ? (checking ? "…" : "—") : p ? money(p.highestBuy, currency) : none}
+      </td>
+      <td className="px-3 py-2 text-right">
+        <input
+          aria-label={`Price for ${i.name}`}
+          inputMode="decimal"
+          placeholder={ask ? (ask / 100).toFixed(2) : none === "…" ? "…" : "0.00"}
+          value={typed ?? ""}
+          onChange={(e) => onPrice(i.marketHashName, e.target.value)}
+          className={cx(inputClass, "num h-7.5 w-20 text-right")}
+        />
+      </td>
+      <td className="num px-4 py-2 text-right" title={each && !walletKnown ? "Your wallet's currency isn't known yet" : undefined}>
+        {each ? (walletKnown ? money(sellerReceives(each, wallet), currency) : "—") : none}
+      </td>
+    </tr>
+  );
+});
+
 function Inventory({ account }: { account: Account }) {
   const run = useApp((s) => s.run);
   const settings = useApp((s) => s.settings)!;
@@ -292,6 +414,8 @@ function Inventory({ account }: { account: Account }) {
   useEffect(() => {
     lastOrder.current = sorted.map((i) => i.marketHashName);
   }, [sorted]);
+  // A long table is drawn a part at a time (see MoreRows); another search, filter or sort starts at its top.
+  const [limit, showMore] = useRowLimit(`${filter}|${query.trim().toLowerCase()}|${sort}`);
 
   // What to price, in order: the items shown, as the table has them, then
   // the rest (not those of games that are hidden). The ticked ones go
@@ -388,13 +512,22 @@ function Inventory({ account }: { account: Account }) {
   const totalBuyer = sellable.reduce((n, i) => n + (priceOf(i) ?? 0) * qtyOf(i), 0);
   const totalYou = sellable.reduce((n, i) => n + sellerReceives(priceOf(i) ?? 0, wallet) * qtyOf(i), 0);
 
-  const toggle = (h: string) =>
-    setSelected((s) => {
-      const n = new Set(s);
-      if (n.has(h)) n.delete(h);
-      else n.add(h);
-      return n;
-    });
+  // The same three functions for as long as the page is open, so a row that didn't change isn't drawn again for their sake.
+  const toggle = useCallback(
+    (h: string) =>
+      setSelected((s) => {
+        const n = new Set(s);
+        if (n.has(h)) n.delete(h);
+        else n.add(h);
+        return n;
+      }),
+    [],
+  );
+  const changeQty = useCallback(
+    (i: InvItem, typed: string) => setQty((q) => ({ ...q, [i.marketHashName]: Math.max(0, Math.min(i.count, Number(typed) || 0)) })),
+    [],
+  );
+  const changePrice = useCallback((name: string, typed: string) => setPrice((x) => ({ ...x, [name]: typed })), []);
 
   if (!items) {
     return loading ? (
@@ -461,9 +594,10 @@ function Inventory({ account }: { account: Account }) {
             title={selected.size > 0 ? "Ask Steam again for the prices of the items selected" : "Ask Steam again for the prices of the items shown"}
             onClick={() => {
               const inTable = sorted.map((i) => i.marketHashName);
+              const there = new Set(inTable);
               const again =
                 selected.size > 0
-                  ? [...inTable.filter((name) => selected.has(name)), ...[...selected].filter((name) => !inTable.includes(name))]
+                  ? [...inTable.filter((name) => selected.has(name)), ...[...selected].filter((name) => !there.has(name))]
                   : inTable;
               const first = new Set(again);
               void useMarketStore.getState().checkPrices(account.steamId, [...again, ...priceOrder.filter((name) => !first.has(name))], again, tickedNow.current);
@@ -505,98 +639,28 @@ function Inventory({ account }: { account: Account }) {
                 }
               }}
             >
-              {sorted.map((i) => {
-                const p = prices[i.marketHashName];
-                const sel = selected.has(i.marketHashName);
-                const each = priceOf(i);
-                const ask = suggested(i);
-                // No price yet: on its way while prices are being checked.
-                const none = !p && checking ? "…" : "—";
-                const about = p
-                  ? (p.problem ??
-                    (p.lowestSell === null && p.highestBuy === null
-                      ? "Nobody is selling or buying this right now"
-                      : `Checked at ${timeOfDay(p.checkedAt)}`))
-                  : checking
-                    ? "Its price is on the way"
-                    : undefined;
-                // The price came from the market's search, which tells no
-                // buy orders: those take a request of the item's own.
-                const noOffers = !!p && waiting(p);
-                const aboutOffers = noOffers
-                  ? checking
-                    ? "Its buy orders are on the way"
-                    : "Its buy orders haven't been read yet"
-                  : p && !p.problem && p.offersAt < p.checkedAt
-                    ? `Buy orders as read at ${timeOfDay(p.offersAt)}`
-                    : about;
-                return (
-                  <tr key={i.marketHashName} className={cx("border-t border-line first:border-t-0", sel && "bg-raised/50")}>
-                    <td className="px-4 py-2">
-                      <input
-                        type="checkbox"
-                        checked={sel}
-                        onChange={() => toggle(i.marketHashName)}
-                        aria-label={`Select ${i.name}`}
-                        className="size-4 accent-[var(--ink)]"
-                      />
-                    </td>
-                    <td className="py-2">
-                      <div className="flex items-center gap-3">
-                        {i.iconUrl ? (
-                          <img src={i.iconUrl} alt="" className="size-9 flex-none rounded bg-well object-contain" />
-                        ) : (
-                          <span className="size-9 flex-none rounded bg-well" aria-hidden="true" />
-                        )}
-                        <div className="min-w-0">
-                          <div className="truncate">{i.name}</div>
-                          <div className="truncate text-[12px] text-faint">
-                            {CLASS_LABEL[i.class]}
-                            {i.game ? `, ${i.game}` : ""}
-                          </div>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="num px-3 py-2 text-right text-muted">{i.count}</td>
-                    <td className="px-3 py-2 text-right">
-                      <input
-                        aria-label={`How many ${i.name} to sell`}
-                        type="number"
-                        min={0}
-                        max={i.count}
-                        value={qtyOf(i)}
-                        onChange={(e) =>
-                          setQty((q) => ({ ...q, [i.marketHashName]: Math.max(0, Math.min(i.count, Number(e.target.value) || 0)) }))
-                        }
-                        className={cx(inputClass, "num h-7.5 w-16 text-right")}
-                      />
-                    </td>
-                    <td className="num px-3 py-2 text-right text-muted" title={about}>
-                      {p ? money(p.lowestSell, currency) : none}
-                    </td>
-                    <td className="num px-3 py-2 text-right text-muted" title={aboutOffers}>
-                      {noOffers ? (checking ? "…" : "—") : p ? money(p.highestBuy, currency) : none}
-                    </td>
-                    <td className="px-3 py-2 text-right">
-                      <input
-                        aria-label={`Price for ${i.name}`}
-                        inputMode="decimal"
-                        placeholder={ask ? (ask / 100).toFixed(2) : none === "…" ? "…" : "0.00"}
-                        value={price[i.marketHashName] ?? ""}
-                        onChange={(e) => setPrice((x) => ({ ...x, [i.marketHashName]: e.target.value }))}
-                        className={cx(inputClass, "num h-7.5 w-20 text-right")}
-                      />
-                    </td>
-                    <td className="num px-4 py-2 text-right" title={each && !walletKnown ? "Your wallet's currency isn't known yet" : undefined}>
-                      {each ? (walletKnown ? money(sellerReceives(each, wallet), currency) : "—") : none}
-                    </td>
-                  </tr>
-                );
-              })}
+              {sorted.slice(0, limit).map((i) => (
+                <ItemRow
+                  key={i.marketHashName}
+                  item={i}
+                  p={prices[i.marketHashName]}
+                  selected={selected.has(i.marketHashName)}
+                  qty={qtyOf(i)}
+                  typed={price[i.marketHashName]}
+                  checking={checking}
+                  wallet={wallet}
+                  walletKnown={walletKnown}
+                  market={market}
+                  onToggle={toggle}
+                  onQty={changeQty}
+                  onPrice={changePrice}
+                />
+              ))}
             </tbody>
           </table>
         </div>
       )}
+      {shown.length > 0 && <MoreRows drawn={Math.min(limit, sorted.length)} total={sorted.length} onMore={showMore} />}
       {unmarketable > 0 && (
         <div className="mt-3 text-[12px] text-faint">
           {unmarketable} item type(s) hidden because Steam doesn't allow them on the market (gems, recently acquired items).

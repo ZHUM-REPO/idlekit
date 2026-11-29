@@ -292,20 +292,19 @@ fn find_in<T>(v: &Value, pick: &impl Fn(&serde_json::Map<String, Value>) -> Opti
 // ------------------------------------------------------------ inventory ---
 
 fn class_of(desc: &Value) -> String {
-    let tags = desc.get("tags").and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut item_class = String::new();
+    let mut item_class = "";
     let mut foil = false;
-    for t in &tags {
+    for t in desc.get("tags").and_then(Value::as_array).into_iter().flatten() {
         let cat = t.get("category").and_then(Value::as_str).unwrap_or("");
         let internal = t.get("internal_name").and_then(Value::as_str).unwrap_or("");
         if cat == "item_class" {
-            item_class = internal.to_string();
+            item_class = internal;
         }
         if cat == "cardborder" && internal == "cardborder_1" {
             foil = true;
         }
     }
-    match item_class.as_str() {
+    match item_class {
         "item_class_2" if foil => "foil",
         "item_class_2" => "card",
         "item_class_3" => "background",
@@ -328,37 +327,47 @@ fn game_of(desc: &Value) -> String {
         .to_string()
 }
 
+/// Adds one answer of the inventory to `groups`, the items of a kind
+/// together. The answer is read where it lies: nothing of it is copied but
+/// the texts an item keeps (an answer for 2,000 items is megabytes, and was
+/// copied whole, twice, before any of it was read).
 pub fn parse_inventory_page(v: &Value, groups: &mut BTreeMap<String, InvItem>) -> (bool, Option<String>) {
-    let descs = v.get("descriptions").and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut by_class: std::collections::HashMap<(String, String), &Value> = std::collections::HashMap::new();
-    for d in &descs {
-        let classid = d.get("classid").and_then(Value::as_str).unwrap_or("").to_string();
-        let instanceid = d.get("instanceid").and_then(Value::as_str).unwrap_or("0").to_string();
+    let mut by_class: std::collections::HashMap<(&str, &str), &Value> = std::collections::HashMap::new();
+    for d in v.get("descriptions").and_then(Value::as_array).into_iter().flatten() {
+        let classid = d.get("classid").and_then(Value::as_str).unwrap_or("");
+        let instanceid = d.get("instanceid").and_then(Value::as_str).unwrap_or("0");
         by_class.insert((classid, instanceid), d);
     }
-    for a in v.get("assets").and_then(Value::as_array).cloned().unwrap_or_default() {
-        let classid = a.get("classid").and_then(Value::as_str).unwrap_or("").to_string();
-        let instanceid = a.get("instanceid").and_then(Value::as_str).unwrap_or("0").to_string();
+    for a in v.get("assets").and_then(Value::as_array).into_iter().flatten() {
+        let classid = a.get("classid").and_then(Value::as_str).unwrap_or("");
+        let instanceid = a.get("instanceid").and_then(Value::as_str).unwrap_or("0");
         let Some(d) = by_class.get(&(classid, instanceid)) else { continue };
-        let hash = d.get("market_hash_name").and_then(Value::as_str).unwrap_or("").to_string();
+        let hash = d.get("market_hash_name").and_then(Value::as_str).unwrap_or("");
         if hash.is_empty() {
             continue;
         }
         let asset_id = a.get("assetid").and_then(Value::as_str).unwrap_or("").to_string();
-        let entry = groups.entry(hash.clone()).or_insert_with(|| InvItem {
-            market_hash_name: hash.clone(),
-            name: d.get("name").and_then(Value::as_str).unwrap_or(&hash).to_string(),
-            item_type: d.get("type").and_then(Value::as_str).unwrap_or("").to_string(),
-            class: class_of(d),
-            game: game_of(d),
-            icon_url: d
-                .get("icon_url")
-                .and_then(Value::as_str)
-                .map(|i| format!("https://community.cloudflare.steamstatic.com/economy/image/{i}/96fx96f"))
-                .unwrap_or_default(),
-            marketable: d.get("marketable").and_then(Value::as_i64).unwrap_or(0) == 1,
-            ..Default::default()
-        });
+        // An item is made up (its texts copied, its tags gone through) for the first of its kind only.
+        if !groups.contains_key(hash) {
+            groups.insert(
+                hash.to_string(),
+                InvItem {
+                    market_hash_name: hash.to_string(),
+                    name: d.get("name").and_then(Value::as_str).unwrap_or(hash).to_string(),
+                    item_type: d.get("type").and_then(Value::as_str).unwrap_or("").to_string(),
+                    class: class_of(d),
+                    game: game_of(d),
+                    icon_url: d
+                        .get("icon_url")
+                        .and_then(Value::as_str)
+                        .map(|i| format!("https://community.cloudflare.steamstatic.com/economy/image/{i}/96fx96f"))
+                        .unwrap_or_default(),
+                    marketable: d.get("marketable").and_then(Value::as_i64).unwrap_or(0) == 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let Some(entry) = groups.get_mut(hash) else { continue };
         entry.count += 1;
         entry.asset_ids.push(asset_id);
     }
@@ -949,6 +958,116 @@ mod tests {
         assert_eq!(suggest_price(&coarse, Some(500), Some(300), "undercutLowest", 1, 0, 0), Some(490));
         assert_eq!(suggest_price(&coarse, Some(500), Some(300), "aboveHighestBuy", 1, 0, 0), Some(310));
         assert_eq!(suggest_price(&coarse, Some(60), None, "undercutLowest", 1, 0, 0), Some(coarse.lowest_price()));
+    }
+
+    /// How 2.6 read an inventory answer: from copies of its two lists. What
+    /// reading it in place is held against below.
+    fn inventory_page_as_before(v: &Value, groups: &mut BTreeMap<String, InvItem>) -> (bool, Option<String>) {
+        fn class_of(desc: &Value) -> String {
+            let tags = desc.get("tags").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut item_class = String::new();
+            let mut foil = false;
+            for t in &tags {
+                let cat = t.get("category").and_then(Value::as_str).unwrap_or("");
+                let internal = t.get("internal_name").and_then(Value::as_str).unwrap_or("");
+                if cat == "item_class" {
+                    item_class = internal.to_string();
+                }
+                if cat == "cardborder" && internal == "cardborder_1" {
+                    foil = true;
+                }
+            }
+            match item_class.as_str() {
+                "item_class_2" if foil => "foil",
+                "item_class_2" => "card",
+                "item_class_3" => "background",
+                "item_class_4" => "emoticon",
+                "item_class_5" => "booster",
+                "item_class_7" => "gems",
+                _ => "other",
+            }
+            .into()
+        }
+        let descs = v.get("descriptions").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut by_class: std::collections::HashMap<(String, String), &Value> = std::collections::HashMap::new();
+        for d in &descs {
+            let classid = d.get("classid").and_then(Value::as_str).unwrap_or("").to_string();
+            let instanceid = d.get("instanceid").and_then(Value::as_str).unwrap_or("0").to_string();
+            by_class.insert((classid, instanceid), d);
+        }
+        for a in v.get("assets").and_then(Value::as_array).cloned().unwrap_or_default() {
+            let classid = a.get("classid").and_then(Value::as_str).unwrap_or("").to_string();
+            let instanceid = a.get("instanceid").and_then(Value::as_str).unwrap_or("0").to_string();
+            let Some(d) = by_class.get(&(classid, instanceid)) else { continue };
+            let hash = d.get("market_hash_name").and_then(Value::as_str).unwrap_or("").to_string();
+            if hash.is_empty() {
+                continue;
+            }
+            let asset_id = a.get("assetid").and_then(Value::as_str).unwrap_or("").to_string();
+            let entry = groups.entry(hash.clone()).or_insert_with(|| InvItem {
+                market_hash_name: hash.clone(),
+                name: d.get("name").and_then(Value::as_str).unwrap_or(&hash).to_string(),
+                item_type: d.get("type").and_then(Value::as_str).unwrap_or("").to_string(),
+                class: class_of(d),
+                game: game_of(d),
+                icon_url: d
+                    .get("icon_url")
+                    .and_then(Value::as_str)
+                    .map(|i| format!("https://community.cloudflare.steamstatic.com/economy/image/{i}/96fx96f"))
+                    .unwrap_or_default(),
+                marketable: d.get("marketable").and_then(Value::as_i64).unwrap_or(0) == 1,
+                ..Default::default()
+            });
+            entry.count += 1;
+            entry.asset_ids.push(asset_id);
+        }
+        let more = v.get("more_items").and_then(Value::as_i64).unwrap_or(0) == 1;
+        let last = v.get("last_assetid").and_then(Value::as_str).map(str::to_string);
+        (more, last)
+    }
+
+    #[test]
+    fn an_inventory_read_in_place_gives_what_it_gave_when_it_was_copied_first() {
+        use crate::mangled::{mangled_json, Rng};
+        // An answer of 60 items of 24 kinds: cards, foils and the other classes, some of a kind
+        // several times, one without a market name, some kinds described twice.
+        let classes = ["item_class_2", "item_class_3", "item_class_4", "item_class_5", "item_class_7", "item_class_9"];
+        let descriptions: Vec<Value> = (0..24usize)
+            .map(|k| {
+                let mut tags = vec![serde_json::json!({ "category": "item_class", "internal_name": classes[k % classes.len()] })];
+                if k % 5 == 0 {
+                    tags.push(serde_json::json!({ "category": "cardborder", "internal_name": if k % 10 == 0 { "cardborder_1" } else { "cardborder_0" } }));
+                }
+                if k % 4 != 3 {
+                    tags.push(serde_json::json!({ "category": "Game", "localized_tag_name": format!("Game {}", k % 7) }));
+                }
+                serde_json::json!({
+                    "classid": (100 + k % 22).to_string(), "instanceid": if k % 3 == 0 { "0" } else { "7" },
+                    "market_hash_name": if k == 5 { String::new() } else { format!("{}-Item {k}", 400 + k) },
+                    "name": format!("Item {k} ™"), "type": "Trading Card", "marketable": if k % 6 != 1 { 1 } else { 0 }, "icon_url": format!("icon{k}"), "tags": tags,
+                })
+            })
+            .collect();
+        let assets: Vec<Value> = (0..60usize)
+            .map(|n| serde_json::json!({ "assetid": (9000 + n).to_string(), "classid": (100 + (n * 5) % 23).to_string(), "instanceid": if (n * 5) % 3 == 0 { "0" } else { "7" } }))
+            .collect();
+        let sample = serde_json::json!({ "assets": assets, "descriptions": descriptions, "more_items": 1, "last_assetid": "9059" });
+        let both = |text: &str| {
+            let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+            let (mut now, mut before) = (BTreeMap::new(), BTreeMap::new());
+            let said = (parse_inventory_page(&v, &mut now), inventory_page_as_before(&v, &mut before));
+            (format!("{:?} {now:?}", said.0), format!("{:?} {before:?}", said.1))
+        };
+        let (now, before) = both(&sample.to_string());
+        assert_eq!(now, before);
+        assert!(now.contains("asset_ids: [") && now.contains("class: \"foil\"") && now.contains("class: \"card\""), "the sample is read at all: {now}");
+        // And the same answer mangled 1,500 ways: whatever one makes of it, the other does too.
+        let mut rng = Rng(0x2717);
+        for round in 0..1500 {
+            let text = mangled_json(&sample, &mut rng);
+            let (now, before) = both(&text);
+            assert_eq!(now, before, "round {round}: {text}");
+        }
     }
 
     #[test]

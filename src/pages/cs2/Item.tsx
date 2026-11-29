@@ -6,7 +6,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Callout, Empty, Pill, cx } from "../../components/ui";
 import { api, openExternal } from "../../lib/api";
 import { orderedTags, useCs2Store } from "../../lib/cs2";
-import { money, plural } from "../../lib/format";
+import { money, numberText, plural } from "../../lib/format";
 import type { Cs2Depth, Cs2ItemPage, Cs2Level, Cs2Listing } from "../../lib/types";
 import { BuyListingDialog, BuyOrderDialog } from "./Buy";
 import { Chips, ItemIcon, ItemName, PriceChart, Wear, useAsked } from "./parts";
@@ -52,15 +52,15 @@ function Ladder({ title, levels, more, currency, empty }: { title: string; level
               return (
                 <tr key={l.price} className="border-t border-line">
                   <td className="num px-4 py-1.5">{money(l.price, currency)}</td>
-                  <td className="num px-3 py-1.5 text-right text-muted">{l.quantity.toLocaleString()}</td>
-                  <td className="num px-4 py-1.5 text-right text-faint">{running.toLocaleString()}</td>
+                  <td className="num px-3 py-1.5 text-right text-muted">{numberText(l.quantity)}</td>
+                  <td className="num px-4 py-1.5 text-right text-faint">{numberText(running)}</td>
                 </tr>
               );
             })}
           </tbody>
         </table>
       )}
-      {levels.length + more > 8 && <div className="border-t border-line px-4 py-1.5 text-[12px] text-faint">and {(levels.length + more - 8).toLocaleString()} more price(s)</div>}
+      {levels.length + more > 8 && <div className="border-t border-line px-4 py-1.5 text-[12px] text-faint">and {numberText(levels.length + more - 8)} more price(s)</div>}
     </div>
   );
 }
@@ -75,7 +75,7 @@ function Summary({ depth, loading, error }: { depth: Cs2Depth | null | undefined
     <div className="flex flex-wrap gap-x-8 gap-y-2 text-[13px]">
       {error && <div className="w-full text-[12px] text-bad">The order book couldn't be read again just now ({error}). This is how it stood before.</div>}
       <div>
-        <span className="num text-[15px] font-semibold">{depth.sellCount.toLocaleString()}</span> <span className="text-muted">for sale</span>
+        <span className="num text-[15px] font-semibold">{numberText(depth.sellCount)}</span> <span className="text-muted">for sale</span>
         {depth.lowestSell !== null && (
           <>
             <span className="text-muted"> starting at </span>
@@ -84,7 +84,7 @@ function Summary({ depth, loading, error }: { depth: Cs2Depth | null | undefined
         )}
       </div>
       <div>
-        <span className="num text-[15px] font-semibold">{depth.buyCount.toLocaleString()}</span> <span className="text-muted">requests to buy</span>
+        <span className="num text-[15px] font-semibold">{numberText(depth.buyCount)}</span> <span className="text-muted">requests to buy</span>
         {depth.highestBuy !== null && (
           <>
             <span className="text-muted"> at </span>
@@ -297,7 +297,7 @@ export function ItemView({ steamId, item, onBack }: { steamId: string; item: Ope
             <Chips
               key={k.facet}
               label={k.name}
-              options={k.tags.map((t) => ({ id: t.tag, name: t.tagName, note: t.listings.toLocaleString(), color: t.color }))}
+              options={k.tags.map((t) => ({ id: t.tag, name: t.tagName, note: numberText(t.listings), color: t.color }))}
               picked={picked[k.facet] ?? []}
               onToggle={(tag) => toggle(k.facet, tag)}
             />
@@ -361,7 +361,7 @@ export function ItemView({ steamId, item, onBack }: { steamId: string; item: Ope
           ) : (
             <>
               <div className="mb-2 text-[12px] text-faint">
-                Showing {listings.length.toLocaleString()} of {plural(Math.max(first.data.total, listings.length), "listing")}, cheapest first
+                Showing {numberText(listings.length)} of {plural(Math.max(first.data.total, listings.length), "listing")}, cheapest first
               </div>
               <div className="overflow-x-auto rounded-xl border border-line bg-panel">
                 <table className="w-full text-left text-[13px]">

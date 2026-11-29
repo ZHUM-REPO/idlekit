@@ -11,12 +11,13 @@
 use crate::sync::Locked;
 use regex::Regex;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
 #[derive(Clone, Serialize)]
@@ -39,10 +40,11 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 static BUF: Mutex<VecDeque<LogLine>> = Mutex::new(VecDeque::new());
 static FILE: Mutex<Option<LogFile>> = Mutex::new(None);
 /// Words to keep out of the log that no pattern can recognise, such as a
-/// Steam sign-in name, each with what to write instead.
-static HIDDEN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-/// This PC's user name as it appears in folder paths.
-static USERS: Mutex<Vec<Regex>> = Mutex::new(Vec::new());
+/// Steam sign-in name, each with what to write instead. The list is shared,
+/// not copied, by every line that is scrubbed; adding a word makes a new one.
+static HIDDEN: LazyLock<Mutex<Arc<Vec<(String, String)>>>> = LazyLock::new(Default::default);
+/// This PC's user name as it appears in folder paths. Shared the same way.
+static USERS: LazyLock<Mutex<Arc<Vec<Regex>>>> = LazyLock::new(Default::default);
 /// Words the log itself is written in. A sign-in name that is one of these is
 /// not hidden as a word: no line carries sign-in names on purpose, and hiding
 /// "steam" everywhere would leave the log unreadable.
@@ -96,59 +98,99 @@ pub fn snapshot() -> (u64, Vec<LogLine>) {
 
 // ------------------------------------------------------------ redaction ---
 
-fn compile(list: &[(&str, &'static str)]) -> Vec<(Regex, &'static str)> {
-    list.iter().map(|(pattern, with)| (Regex::new(pattern).expect("valid log pattern"), *with)).collect()
+/// What a text must hold for a pattern to find anything in it. A pattern that
+/// may begin wherever a word begins is tried at every such place, which makes
+/// it slow to say no; for those, a thing no match can be without is looked for
+/// first, and the pattern is left out when it isn't there. That changes
+/// nothing about what is hidden: only what couldn't have matched is skipped.
+enum Needs {
+    Nothing,
+    /// One of the words the pattern looks for, read as the pattern reads them (capitals and all).
+    Words(Regex),
+    /// This many of one character.
+    Times(u8, usize),
+    /// This text.
+    Text(&'static str),
+}
+
+impl Needs {
+    fn has(&self, text: &str) -> bool {
+        match self {
+            Needs::Nothing => true,
+            Needs::Words(any) => any.is_match(text),
+            Needs::Times(byte, times) => text.bytes().filter(|b| b == byte).take(*times).count() == *times,
+            Needs::Text(part) => text.contains(part),
+        }
+    }
+}
+
+/// One thing to hide: what it looks like, what is written in its place, and what a text must hold for it to be there.
+struct Scrub {
+    pattern: Regex,
+    with: &'static str,
+    needs: Needs,
+}
+
+fn compile(list: Vec<(&str, &'static str, Needs)>) -> Vec<Scrub> {
+    list.into_iter().map(|(pattern, with, needs)| Scrub { pattern: Regex::new(pattern).expect("valid log pattern"), with, needs }).collect()
 }
 
 /// Secrets with a recognisable shape. These run first.
-fn secrets() -> &'static [(Regex, &'static str)] {
-    static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+fn secrets() -> &'static [Scrub] {
+    static PATTERNS: OnceLock<Vec<Scrub>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
-        compile(&[
+        compile(vec![
             // Sign-in tokens (JWTs): refresh tokens, access tokens, the value of the login cookie.
-            (r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?", "<token>"),
+            (r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?", "<token>", Needs::Nothing),
             // Secrets passed as web address parameters.
             (
                 r"(?i)([?&](?:key|access_token|refresh_token|token|sessionid|code|password|client_id|request_id|nonce|auth|steamguard)=)[^&\s)\x22']+",
                 "$1<hidden>",
+                Needs::Nothing,
             ),
             // Cookies and secrets written as name=value or name: value.
             (
                 r#"(?i)\b(steamLoginSecure|steamRefresh_steam|sessionid|steamMachineAuth\w*|refresh_token|access_token|guard_data|shared_secret|identity_secret)\b(\\?["']?\s*[=:]\s*\\?["']?)[^\s&;,"'\\)]+"#,
                 "$1$2<hidden>",
+                // The same names, read the same way, without the rest of the pattern.
+                Needs::Words(
+                    Regex::new("(?i)steamLoginSecure|steamRefresh_steam|sessionid|steamMachineAuth|refresh_token|access_token|guard_data|shared_secret|identity_secret")
+                        .expect("valid log pattern"),
+                ),
             ),
             // A password in a form or in JSON. Not "password: " in a sentence,
             // which is how the app's own lines and Steam's messages use the word.
-            (r#"(?i)\b(password)(\\?["']\s*:\s*\\?["']?|\\?["']?\s*=\s*\\?["']?)[^\s&;,"'\\)]+"#, "$1$2<hidden>"),
+            (r#"(?i)\b(password)(\\?["']\s*:\s*\\?["']?|\\?["']?\s*=\s*\\?["']?)[^\s&;,"'\\)]+"#, "$1$2<hidden>", Needs::Nothing),
             // The QR sign-in link.
-            (r"https://s\.team/q/\S+", "<sign-in link>"),
+            (r"https://s\.team/q/\S+", "<sign-in link>", Needs::Nothing),
             // A profile's custom address, which is a name its owner picked.
-            (r#"(?i)(steamcommunity\.com/id/)[^/\s"'<>?#]+"#, "$1<profile>"),
+            (r#"(?i)(steamcommunity\.com/id/)[^/\s"'<>?#]+"#, "$1<profile>", Needs::Nothing),
         ])
     })
 }
 
 /// People and places. These run after Steam IDs and this PC's own user name.
-fn places() -> &'static [(Regex, &'static str)] {
-    static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+fn places() -> &'static [Scrub] {
+    static PATTERNS: OnceLock<Vec<Scrub>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
-        compile(&[
+        compile(vec![
             // A user name inside a Windows folder path. A name of several words
             // only counts when the path goes on after it; otherwise it ends at
             // the first space, so the rest of the sentence is kept.
             (
                 r#"(?i)\b([a-z]:[\\/]+Users[\\/]+)(?:[^\\/"'<>|:*?\s]+(?: [^\\/"'<>|:*?\s]+){0,2}([\\/])|[^\\/"'<>|:*?\s]+)"#,
                 "${1}<user>${2}",
+                Needs::Nothing,
             ),
             // The same on Linux and macOS.
-            (r#"(/home/|/Users/)[^/\s"'<>]+"#, "$1<user>"),
+            (r#"(/home/|/Users/)[^/\s"'<>]+"#, "$1<user>", Needs::Nothing),
             // E-mail addresses.
-            (r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}", "<email>"),
-            // IPv6 addresses written out in full,
-            (r"(?i)\b(?:[0-9a-f]{1,4}:){5,7}[0-9a-f]{1,4}\b", "<ip>"),
+            (r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}", "<email>", Needs::Nothing),
+            // IPv6 addresses written out in full (five colons at the least),
+            (r"(?i)\b(?:[0-9a-f]{1,4}:){5,7}[0-9a-f]{1,4}\b", "<ip>", Needs::Times(b':', 5)),
             // and shortened with "::", which needs a group on both sides or two before it.
-            (r"(?i)\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5}::[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5}\b", "<ip>"),
-            (r"(?i)\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){1,6}::", "<ip>"),
+            (r"(?i)\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5}::[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5}\b", "<ip>", Needs::Text("::")),
+            (r"(?i)\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){1,6}::", "<ip>", Needs::Text("::")),
         ])
     })
 }
@@ -169,33 +211,54 @@ fn long_run() -> &'static Regex {
 }
 
 /// Replaces the matches `with` returns something for. It is given the match,
-/// the text before it and the text after it.
-fn replace_each(text: &str, pattern: &Regex, with: impl Fn(&str, &str, &str) -> Option<String>) -> String {
-    let mut out = String::with_capacity(text.len());
+/// the text before it and the text after it. A text with nothing to replace
+/// comes back as it is, uncopied: most lines have nothing to hide.
+fn replace_each<'a>(text: &'a str, pattern: &Regex, with: impl Fn(&str, &str, &str) -> Option<String>) -> Cow<'a, str> {
+    let mut out: Option<String> = None;
     let mut copied = 0;
     for found in pattern.find_iter(text) {
         if let Some(new) = with(found.as_str(), &text[..found.start()], &text[found.end()..]) {
+            let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
             out.push_str(&text[copied..found.start()]);
             out.push_str(&new);
             copied = found.end();
         }
     }
-    out.push_str(&text[copied..]);
-    out
+    match out {
+        Some(mut out) => {
+            out.push_str(&text[copied..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 /// SteamID64s, shortened to their last four digits so accounts can still be
 /// told apart. Found as whole runs of digits, so one is recognised next to
 /// anything: "steamid_7656…", "%3D7656…".
-fn shorten_steam_ids(text: &str) -> String {
+fn shorten_steam_ids(text: &str) -> Cow<'_, str> {
+    // Every SteamID64 begins like this: without it there is none to look for.
+    if !text.contains("7656119") {
+        return Cow::Borrowed(text);
+    }
     replace_each(text, digits(), |run, _, _| {
-        (run.len() == 17 && run.starts_with("7656119")).then(|| format!("<steam id …{}>", &run[13..]))
+        (run.len() == 17 && run.starts_with("7656119")).then(|| {
+            // The last four digits, found by letter and not by byte: a run of seventeen bytes
+            // can hold digits of other scripts, which take two or three bytes each, and cutting
+            // one of those in half is a fault. For a Steam ID it is the fourteenth byte either way.
+            let from = run.char_indices().rev().nth(3).map_or(0, |(at, _)| at);
+            format!("<steam id …{}>", &run[from..])
+        })
     })
 }
 
 /// IPv4 addresses. Four numbers with dots are also how some versions are
 /// written, so those are left alone when the text says that is what they are.
-fn hide_ipv4(text: &str) -> String {
+fn hide_ipv4(text: &str) -> Cow<'_, str> {
+    // Four numbers have three dots between them.
+    if !Needs::Times(b'.', 3).has(text) {
+        return Cow::Borrowed(text);
+    }
     replace_each(text, ipv4(), |found, before, after| {
         let octets = found.split('.').all(|part| part.parse::<u16>().is_ok_and(|n| n <= 255));
         let longer = before.ends_with('.') || after.starts_with('.') && after[1..].starts_with(|c: char| c.is_ascii_digit());
@@ -220,8 +283,27 @@ fn reads_as_names(run: &str) -> bool {
         })
 }
 
+/// Whether forty or more of the characters a key is written in follow one another anywhere in the text.
+fn has_long_run(text: &str) -> bool {
+    let mut run = 0;
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-') {
+            run += 1;
+            if run >= 40 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
 /// Anything else long and unreadable is more likely a key than a word.
-fn hide_long_runs(text: &str) -> String {
+fn hide_long_runs(text: &str) -> Cow<'_, str> {
+    if !has_long_run(text) {
+        return Cow::Borrowed(text);
+    }
     replace_each(text, long_run(), |run, _, _| (!reads_as_names(run)).then(|| "<hidden>".to_string()))
 }
 
@@ -242,22 +324,30 @@ fn user_in_paths(name: &str) -> Option<Regex> {
 /// Replaces whole occurrences of `word`, whatever their capitals: not when it
 /// is only part of a longer word, so hiding the sign-in name "max" leaves
 /// "maximum" alone.
-fn replace_word(text: &str, word: &str, with: &str) -> String {
+fn replace_word<'a>(text: &'a str, word: &str, with: &str) -> Cow<'a, str> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let (bytes, needle) = (text.as_bytes(), word.as_bytes());
     if needle.is_empty() || bytes.len() < needle.len() {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
-    let mut out = String::with_capacity(text.len());
+    let first = needle[0].to_ascii_lowercase();
+    // Nothing is copied before the first place the word stands alone.
+    let mut out: Option<String> = None;
     let mut copied = 0;
     let mut at = 0;
     while at + needle.len() <= bytes.len() {
+        // Most places fail on their first letter: looked at before anything else is.
+        if bytes[at].to_ascii_lowercase() != first {
+            at += 1;
+            continue;
+        }
         let end = at + needle.len();
         let found = bytes[at..end].eq_ignore_ascii_case(needle) && text.is_char_boundary(at) && text.is_char_boundary(end);
         let alone = found
             && !text[..at].chars().next_back().is_some_and(is_word)
             && !text[end..].chars().next().is_some_and(is_word);
         if alone {
+            let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
             out.push_str(&text[copied..at]);
             out.push_str(with);
             copied = end;
@@ -266,50 +356,84 @@ fn replace_word(text: &str, word: &str, with: &str) -> String {
             at += 1;
         }
     }
-    out.push_str(&text[copied..]);
-    out
+    match out {
+        Some(mut out) => {
+            out.push_str(&text[copied..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(text),
+    }
+}
+
+/// One step of the scrubbing: `text` itself when the step had nothing to
+/// replace, so that only a step that changes the text makes a new one.
+fn step<'a>(text: Cow<'a, str>, replace: impl FnOnce(&str) -> Cow<'_, str>) -> Cow<'a, str> {
+    let changed = match replace(&text) {
+        Cow::Owned(new) => Some(new),
+        Cow::Borrowed(_) => None,
+    };
+    match changed {
+        Some(new) => Cow::Owned(new),
+        None => text,
+    }
 }
 
 /// Takes personal and secret data out of a line: tokens, cookies, Steam IDs,
 /// user names in paths, e-mail and network addresses, long opaque strings,
 /// this PC's user name (`users`) and the given words (sign-in names).
-fn redact_all(text: &str, hidden: &[(String, String)], users: &[Regex]) -> String {
-    let mut out = text.to_string();
-    for (pattern, with) in secrets() {
-        if pattern.is_match(&out) {
-            out = pattern.replace_all(&out, *with).into_owned();
+///
+/// The steps are the same, in the same order, whether or not a line has
+/// anything to hide; one that has nothing comes back as it was given, without
+/// a copy made at each step.
+fn redact_all<'a>(text: &'a str, hidden: &[(String, String)], users: &[Regex]) -> Cow<'a, str> {
+    let mut out = Cow::Borrowed(text);
+    for scrub in secrets() {
+        if scrub.needs.has(&out) {
+            out = step(out, |t| scrub.pattern.replace_all(t, scrub.with));
         }
     }
-    out = shorten_steam_ids(&out);
+    out = step(out, shorten_steam_ids);
     for user in users {
-        if user.is_match(&out) {
-            out = user.replace_all(&out, "${1}<user>${2}").into_owned();
+        out = step(out, |t| user.replace_all(t, "${1}<user>${2}"));
+    }
+    for scrub in places() {
+        if scrub.needs.has(&out) {
+            out = step(out, |t| scrub.pattern.replace_all(t, scrub.with));
         }
     }
-    for (pattern, with) in places() {
-        if pattern.is_match(&out) {
-            out = pattern.replace_all(&out, *with).into_owned();
-        }
-    }
-    out = hide_ipv4(&out);
-    out = hide_long_runs(&out);
+    out = step(out, hide_ipv4);
+    out = step(out, hide_long_runs);
     for (word, with) in hidden {
-        out = replace_word(&out, word, with);
+        out = step(out, |t| replace_word(t, word, with));
     }
     out
 }
 
 #[cfg(test)]
 pub fn redact_with(text: &str, hidden: &[(String, String)]) -> String {
-    redact_all(text, hidden, &[])
+    redact_all(text, hidden, &[]).into_owned()
+}
+
+/// The words and user names to hide, as they stand now. Never without them:
+/// a list that couldn't be had would mean a sign-in name written out as it is.
+fn to_hide() -> (Arc<Vec<(String, String)>>, Arc<Vec<Regex>>) {
+    (Arc::clone(&HIDDEN.locked()), Arc::clone(&USERS.locked()))
 }
 
 pub fn redact(text: &str) -> String {
-    // Never without the words to hide: a list that couldn't be had would
-    // mean a sign-in name written out as it is.
-    let hidden = HIDDEN.locked().clone();
-    let users = USERS.locked().clone();
-    redact_all(text, &hidden, &users)
+    let (hidden, users) = to_hide();
+    redact_all(text, &hidden, &users).into_owned()
+}
+
+/// The same for a text that is given away: one with nothing to hide is
+/// handed back as it is.
+fn redact_owned(text: String) -> String {
+    let (hidden, users) = to_hide();
+    let changed = match redact_all(&text, &hidden, &users) {
+        Cow::Owned(new) => Some(new),
+        Cow::Borrowed(_) => None,
+    };
+    changed.unwrap_or(text)
 }
 
 /// How an account is named in the log: by the last four digits of its Steam
@@ -332,6 +456,7 @@ pub fn hide(word: &str, with: &str) {
     }
     let mut hidden = HIDDEN.locked();
     if !hidden.iter().any(|(w, _)| w.eq_ignore_ascii_case(word)) {
+        let hidden = Arc::make_mut(&mut hidden);
         hidden.push((word.to_string(), with.to_string()));
         // Longest first, so a name that contains another is replaced whole.
         hidden.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
@@ -344,7 +469,7 @@ pub fn hide_user(name: &str) {
     if let Some(pattern) = user_in_paths(name) {
         let mut users = USERS.locked();
         if !users.iter().any(|u| u.as_str() == pattern.as_str()) {
-            users.push(pattern);
+            Arc::make_mut(&mut users).push(pattern);
         }
     }
 }
@@ -400,13 +525,24 @@ impl LogFile {
     }
 }
 
+/// How a line's time is written in log.txt, taken apart once: every line is written with it.
+fn time_format() -> &'static [chrono::format::Item<'static>] {
+    static ITEMS: OnceLock<Vec<chrono::format::Item<'static>>> = OnceLock::new();
+    ITEMS.get_or_init(|| chrono::format::StrftimeItems::new("%Y-%m-%d %H:%M:%S%.3fZ").collect())
+}
+
 /// One line of log.txt: UTC time, level, where it came from, what happened.
 fn format_line(line: &LogLine) -> String {
     let when = chrono::DateTime::from_timestamp_millis(line.ts)
-        .map(|t| t.format("%Y-%m-%d %H:%M:%S%.3fZ").to_string())
+        .map(|t| t.format_with_items(time_format().iter()).to_string())
         .unwrap_or_default();
     // A message of several lines stays readable and can't pass for other entries.
-    let message = line.message.replace('\r', "").replace('\n', "\n        ");
+    // Most are one line, and are written from where they are.
+    let message: Cow<'_, str> = if line.message.contains(['\r', '\n']) {
+        Cow::Owned(line.message.replace('\r', "").replace('\n', "\n        "))
+    } else {
+        Cow::Borrowed(&line.message)
+    };
     format!("{when}  {:<5}  {:<9}  {message}\n", line.level, line.scope)
 }
 
@@ -447,8 +583,9 @@ pub fn file_path() -> Option<PathBuf> {
 // -------------------------------------------------------------- logging ---
 
 fn push(level: &'static str, scope: &str, message: String) {
-    let mut message = redact(&message);
-    if message.chars().count() > MAX_MESSAGE_CHARS {
+    let mut message = redact_owned(message);
+    // A text can't have more letters than bytes: only a long one is counted.
+    if message.len() > MAX_MESSAGE_CHARS && message.chars().count() > MAX_MESSAGE_CHARS {
         message = message.chars().take(MAX_MESSAGE_CHARS).collect::<String>() + " … (cut short)";
     }
     let mut line = LogLine {
@@ -475,7 +612,10 @@ fn push(level: &'static str, scope: &str, message: String) {
             file.write(&format_line(&line));
         }
     }
-    emit("log://line", line);
+    // A line carries its own number (taken above, under the lock), so it goes to the window as it is.
+    if let Some(app) = APP.get() {
+        let _ = app.emit("log://line", line);
+    }
 }
 
 pub fn info(scope: &str, message: impl Into<String>) {
@@ -539,6 +679,173 @@ mod tests {
 
     fn clean(text: &str) -> String {
         redact_with(text, &[])
+    }
+
+    #[test]
+    fn digits_of_other_scripts_after_a_steam_ids_start_are_no_fault() {
+        // "7656119" and ten more bytes of digits, some two bytes long and some three: seventeen
+        // bytes like a SteamID64, whose last four digits don't begin at the fourteenth byte.
+        let odd = "7656119\u{0660}\u{0660}\u{0969}\u{0969}";
+        assert_eq!(odd.len(), 17);
+        let line = format!("price {odd} for item");
+        let scrubbed = std::panic::catch_unwind(|| clean(&line)).expect("scrubbing the line must not fault");
+        assert!(scrubbed.starts_with("price ") && scrubbed.ends_with(" for item"), "{scrubbed}");
+        // A real one reads as it always did.
+        assert_eq!(clean("account 76561198012345678 signed in"), "account <steam id …5678> signed in");
+    }
+
+    /// The scrubbing as 2.6 did it: a copy of the line made at every step,
+    /// whether or not the step had anything to replace. What 2.7's is held
+    /// against below; the patterns and the checks inside each step are shared.
+    fn redact_all_as_before(text: &str, hidden: &[(String, String)], users: &[Regex]) -> String {
+        fn replace_each(text: &str, pattern: &Regex, with: impl Fn(&str, &str, &str) -> Option<String>) -> String {
+            let mut out = String::with_capacity(text.len());
+            let mut copied = 0;
+            for found in pattern.find_iter(text) {
+                if let Some(new) = with(found.as_str(), &text[..found.start()], &text[found.end()..]) {
+                    out.push_str(&text[copied..found.start()]);
+                    out.push_str(&new);
+                    copied = found.end();
+                }
+            }
+            out.push_str(&text[copied..]);
+            out
+        }
+        fn replace_word(text: &str, word: &str, with: &str) -> String {
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let (bytes, needle) = (text.as_bytes(), word.as_bytes());
+            if needle.is_empty() || bytes.len() < needle.len() {
+                return text.to_string();
+            }
+            let mut out = String::with_capacity(text.len());
+            let mut copied = 0;
+            let mut at = 0;
+            while at + needle.len() <= bytes.len() {
+                let end = at + needle.len();
+                let found = bytes[at..end].eq_ignore_ascii_case(needle) && text.is_char_boundary(at) && text.is_char_boundary(end);
+                let alone = found && !text[..at].chars().next_back().is_some_and(is_word) && !text[end..].chars().next().is_some_and(is_word);
+                if alone {
+                    out.push_str(&text[copied..at]);
+                    out.push_str(with);
+                    copied = end;
+                    at = end;
+                } else {
+                    at += 1;
+                }
+            }
+            out.push_str(&text[copied..]);
+            out
+        }
+        let mut out = text.to_string();
+        for Scrub { pattern, with, .. } in secrets() {
+            if pattern.is_match(&out) {
+                out = pattern.replace_all(&out, *with).into_owned();
+            }
+        }
+        // As it was, fault and all, for digits of other scripts (see the test above): none of the lines below has such a run.
+        out = replace_each(&out, digits(), |run, _, _| (run.len() == 17 && run.starts_with("7656119")).then(|| format!("<steam id …{}>", &run[13..])));
+        for user in users {
+            if user.is_match(&out) {
+                out = user.replace_all(&out, "${1}<user>${2}").into_owned();
+            }
+        }
+        for Scrub { pattern, with, .. } in places() {
+            if pattern.is_match(&out) {
+                out = pattern.replace_all(&out, *with).into_owned();
+            }
+        }
+        out = replace_each(&out, ipv4(), |found, before, after| {
+            let octets = found.split('.').all(|part| part.parse::<u16>().is_ok_and(|n| n <= 255));
+            let longer = before.ends_with('.') || after.starts_with('.') && after[1..].starts_with(|c: char| c.is_ascii_digit());
+            let word = before.trim_end().rsplit(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_ascii_lowercase();
+            let version = matches!(word.as_str(), "version" | "ver" | "v" | "view" | "build");
+            (octets && !longer && !version).then(|| "<ip>".to_string())
+        });
+        out = replace_each(&out, long_run(), |run, _, _| (!reads_as_names(run)).then(|| "<hidden>".to_string()));
+        for (word, with) in hidden {
+            out = replace_word(&out, word, with);
+        }
+        out
+    }
+
+    #[test]
+    fn scrubbing_gives_what_it_gave_when_every_step_copied_the_line() {
+        use crate::mangled::{mangled_text, Rng};
+        let hidden = vec![
+            ("maximilian".to_string(), "<sign-in name>".to_string()),
+            ("gaben".to_string(), "<sign-in name>".to_string()),
+            ("max".to_string(), "<sign-in name>".to_string()),
+            ("élan_42".to_string(), "<sign-in name>".to_string()),
+        ];
+        let users: Vec<Regex> = ["Ada Lovelace", "ada", "Max"].iter().filter_map(|n| user_in_paths(n)).collect();
+        // Lines of every kind the log holds: most with nothing to hide, and each thing that is hidden in some.
+        let lines = [
+            "",
+            " ",
+            "The window is ready",
+            "Start idling: 2 game(s) (440, 570): done in 31 ms",
+            "GET steamcommunity.com/inventory/76561198012345678/753/6?l=english&count=2000 → 200, 41.2 KB in 412 ms",
+            "account …1234: new web session ready in 512 ms (good for 23 h more)",
+            "Buying AK-47 | Redline (Field-Tested) (listing …9120): No answer came from Steam: the connection was lost",
+            "farming.checkMinutes: 10 → 15",
+            "Quick prices: 174 item(s) priced from 5 request(s) to Steam's market search",
+            "steamLoginSecure=76561198012345678%7C%7CeyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJyOjBDRUZfMjM0NTY3ODlfQUJDREUifQ.c2lnbmF0dXJlX3NpZ25hdHVyZV9zaWduYXR1cmU; sessionid=0123456789abcdef01234567",
+            "POST https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/?access_token=abcdef0123456789&steamid=76561198012345678 failed",
+            "{\"password\":\"hunter2!\",\"refresh_token\":\"eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiI3NjU2MTE5ODAxMjM0NTY3OCJ9.c2ln\"}",
+            "password: wrong, try again; Password = \"s3cret\"; the password was refused",
+            "Sign in with https://s.team/q/1/12345678901234567890 before it runs out",
+            "Profile at https://steamcommunity.com/id/gaben/ and steamcommunity.com/profiles/76561197960287930",
+            "Couldn't read C:\\Users\\Ada Lovelace\\AppData\\Roaming\\dev.idlekit.app\\config.json and c:/users/ada/x.txt",
+            "D:\\Profiles\\ada\\Steam\\config\\loginusers.vdf; %5CUsers%5CAda%20Lovelace%5C; /home/max/.local/share; /Users/max",
+            "Mail max@example.com or MAXIMILIAN.MUSTER+steam@mail.example.co.uk about it",
+            "Connected to 162.254.197.39:27017 (cm), then 2a01:bc80:8::200:1, fe80::1, ::1 and 10.0.0.300; version 1.2.3.4 build 10.0.19045.1",
+            "Key AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIj= and ACH_WIN_ONE_HUNDRED_GAMES_IN_A_ROW_WITHOUT_LOSING and ISteamUserStats/GetSchemaForGame/v2",
+            "max, Max and MAX signed in; maximum, climax and max_level stay; (max) max. gaben's élan_42 élan_421 Maximilian",
+            "steamid_76561198012345678 %3D76561198012345678 765611980123456789 7656119801234567 12345678901234567",
+            "Line one\r\nLine two with max\n\tand 192.168.1.20",
+            "龍王 ★ StatTrak™ max 龍max max龍 🙂max🙂 ß max",
+            "token=abc&key=XYZ&code=12345&nonce=n&auth=a&steamguard=g&client_id=77&request_id=req&sessionid=s&password=p",
+            "guard_data: \"eyJhbGciOiJIUzI1NiJ9.eyJhIjoiYiJ9.c2lnbmF0dXJl\", shared_secret = abc/def+ghi=, identity_secret:'zzz'",
+            // What a pattern needs, with and without the pattern itself: colons, "::", dots, long runs, names in odd capitals.
+            "at 10:20:30: step 1: 2: 3: done; std::fmt::Display and a::b; cafe::1 dead:beef::; 1:2:3:4:5:6 and 1:2:3:4:5:6:7:8",
+            "v1.2.3 of 4.5 took 1.5 s... 1.2.3. and 1.2.3.4. and .1.2.3.4 and 256.1.1.1, ١.٢.٣.٤",
+            "0123456789012345678901234567890123456789 ABCDEFGHIJ_KLMNOPQRST_UVWXYZABCD_EFGHIJKLMN 012345678901234567890123456789012345678",
+            "\u{17f}e\u{17f}\u{17f}ionid=abcdef; acce\u{17f}s_to\u{212a}en: xyz; SESSIONID = 1; SteamLoginSecure:2; steammachineauth123=3; mysessionid=4; sessionidx=5",
+            "?to\u{212a}en=abc&\u{212a}ey=def and pa\u{17f}\u{17f}word=\"x\" and C:\\U\u{17f}ers\\ada\\file",
+        ];
+        let mut compared = 0;
+        let mut same = |text: &str| {
+            for (words, names) in [(&hidden[..], &users[..]), (&[][..], &users[..]), (&hidden[..], &[][..]), (&[][..], &[][..])] {
+                assert_eq!(redact_all(text, words, names), redact_all_as_before(text, words, names), "for {text:?}");
+                compared += 1;
+            }
+        };
+        for line in lines {
+            same(line);
+        }
+        // Each line cut, doubled and with odd pieces put in, a few hundred ways, and lines run together.
+        let mut rng = Rng(0x27_0C);
+        for round in 0..6000 {
+            let line = lines[rng.below(lines.len())];
+            let mangled = mangled_text(line, &mut rng);
+            same(&mangled);
+            if round % 3 == 0 {
+                same(&format!("{mangled} {}", lines[rng.below(lines.len())]));
+            }
+        }
+        assert!(compared > 30_000, "{compared}");
+        // A line with nothing to hide is handed back as it was given, not as a copy of it.
+        assert!(matches!(redact_all("Start idling: 2 game(s) (440, 570): done in 31 ms", &hidden, &users), Cow::Borrowed(_)));
+        assert!(matches!(redact_all("max signed in", &hidden, &users), Cow::Owned(_)));
+        // And a line in log.txt reads as before, of one line or of several.
+        let line = |message: &str| LogLine { seq: 1, ts: 1_795_896_664_123, level: "warn", scope: "market".into(), message: message.into() };
+        assert_eq!(format_line(&line("one line")), "2026-11-28 20:11:04.123Z  warn   market     one line\n");
+        assert_eq!(format_line(&line("first\r\nsecond\nthird")), "2026-11-28 20:11:04.123Z  warn   market     first\n        second\n        third\n");
+        let as_before = |l: &LogLine| chrono::DateTime::from_timestamp_millis(l.ts).map(|t| t.format("%Y-%m-%d %H:%M:%S%.3fZ").to_string()).unwrap_or_default();
+        for ts in [0, 1, 999, 951_782_400_000, 1_795_896_664_123, 4_102_444_799_999, -1, i64::MAX, i64::MIN] {
+            let l = LogLine { ts, ..line("x") };
+            assert!(format_line(&l).starts_with(&as_before(&l)), "{ts}");
+        }
     }
 
     /// Run by itself (`cargo test a_fault_while_the_hidden`): as 2.5 was, it
@@ -620,7 +927,7 @@ mod tests {
     #[test]
     fn this_pcs_user_name_is_hidden_in_any_folder_path() {
         let users = vec![user_in_paths("Zed Zedson").unwrap(), user_in_paths("zz").unwrap()];
-        let clean = |text: &str| redact_all(text, &[], &users);
+        let clean = |text: &str| redact_all(text, &[], &users).into_owned();
         assert_eq!(clean(r"D:\Profiles\Zed Zedson\AppData\Roaming\x"), r"D:\Profiles\<user>\AppData\Roaming\x");
         assert_eq!(clean(r"\\NAS\home\zz\steam and E:\zz"), r"\\NAS\home\<user>\steam and E:\<user>");
         assert_eq!(clean("https://asset.localhost/C%3A%5CUsers%5Czz%5CAppData%5Cart.jpg"), "https://asset.localhost/C%3A%5CUsers%5C<user>%5CAppData%5Cart.jpg");

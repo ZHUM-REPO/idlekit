@@ -309,7 +309,8 @@ async fn unlock_game(
     }
     let helper = app.helpers.ensure(appid).await?;
     let data = helper.request("achievements", Value::Null, Duration::from_secs(40)).await?;
-    let list = data.get("achievements").and_then(Value::as_array).cloned().unwrap_or_default();
+    // Read where it lies in the helper's answer, not from a copy of it.
+    let list: &[Value] = data.get("achievements").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     // Not "finished": that would drop the game from the queue, and an empty
     // list is also what Steam gives while it is still loading the game's data.
     if list.is_empty() {
@@ -361,7 +362,7 @@ async fn unlock_game(
         update(shared, appid, |g| {
             g.status = "waiting".into();
             g.next_at = now_ms() + delay.as_millis() as i64;
-            g.next_name = todo[i].name.clone();
+            g.next_name.clone_from(&todo[i].name);
         });
         if !sleep_or_cancel(delay, token).await {
             return Ok(false);

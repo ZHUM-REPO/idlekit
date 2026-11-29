@@ -145,7 +145,7 @@ async fn startup(app: App, handle: AppHandle) {
     // whenever "look for updates" is on.
     let (looked, look_over) = tokio::sync::watch::channel(false);
     {
-        let (app, handle) = (app.clone(), handle.clone());
+        let app = app.clone();
         tokio::spawn(async move {
             let answered = updates::update_before_starting(&app, &handle).await;
             let _ = looked.send(true);

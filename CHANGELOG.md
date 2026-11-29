@@ -2,6 +2,37 @@
 
 The section for the version being released becomes the text of its release page.
 
+## 2.7
+
+A release for speed. What IdleKit shows and does is as in 2.6, with one exception told below: long tables are drawn a part at a time. Every change was timed before and after on the same machine, and what the changed code gives was held against what 2.6 gave.
+
+The numbers come from a test machine with far more on each page than most accounts have: 1,000 Market items, 1,000 CS2 items, a library of 2,000 games, a game of 500 achievements, 1,500 log lines. For the window they are Chrome's own count of the time a page is busy with one action, the median of three rounds; for the rest, the code built the way the release is. On another PC the numbers will differ; how they stand next to each other should hold.
+
+In the window:
+
+- **The Market's table no longer does a thousand rows' work for one row's change.** Every price that arrived, every tick and every letter typed in a price box drew the whole table again. With 1,000 items a price arriving kept the page busy for 40 ms, a tick for 19 ms, a letter in a price box for 35 ms. Now a change draws its own row: 8 ms, 4 ms and 8 ms.
+- **The CS2 Sell table likewise.** A tick went from 119 ms to 6 ms, a letter in a price box from 210 ms to 19 ms, a letter in the filter from 59 ms to 6 ms.
+- **Long tables are drawn a part at a time.** This is the one thing that looks different. The Market's table, the CS2 Sell table, the item lists of a new trade offer and the list of games on the Achievements page draw their first 200 rows. More follow by themselves as you scroll towards the end. The two tables have a line under them that says how many rows are drawn, with **Show 200 more** and **Show all**; the two lists end in a **Show 200 more** button. Searching, sorting, the select-all box and listing the ticked items go by the whole list as before, drawn or not. Opening the Market with 1,000 items went from 411 ms of work to 115 ms, sorting it from 193 ms to 62 ms, taking a search away again from 211 ms to 24 ms; opening CS2 Sell from 396 ms to 81 ms. With every row drawn (Show all), a tick on the Market takes 5 ms (20 before) and a letter in a price box 27 ms (41 before); on CS2 Sell 46 ms (146) and 60 ms (264).
+- **Money, numbers, dates and times are written by formatters that are made once and kept.** One was made anew for every single amount on screen: 30 to 50 millionths of a second for an amount of money and 110 to 190 for a time of day, against about one with a kept formatter, and a table of a thousand prices is some thousands of them each time it is drawn. What is written is the same, letter for letter: 2,742 values were compared with what 2.6 wrote, in seven languages and time zones.
+- **Achievements.** Switching one achievement of 500 went from 57 ms to 5 ms. With a library of 2,000 games, the first letter typed in "Find a game" went from 300–400 ms to 20–30 ms: the list was put in order and drawn whole again for every letter, and is now put in order once.
+- **The Logs page** with 1,500 lines: coming back to it went from 288 ms to 100 ms, taking a filter away from 138 ms to 49 ms.
+- **A new trade offer.** Typing the note no longer draws both item lists again, and ticking an item draws that item.
+- **CS2 search results** are no longer drawn again for every letter typed above them.
+- **Pictures in long lists** (achievement icons, Market items) are fetched as they come near the part in view, not all at once.
+
+Behind the window:
+
+- **The two parts of the CS2 inventory are asked for at the same time** (the items you can sell and trade, and the trade-protected ones). The wait is the longer of the two answers, not one after the other: against a stand-in for Steam that takes 400 ms for each, the inventory was read in 410 ms where 2.6 took 815 ms.
+- **A Steam inventory answer is read where it lies.** It was copied whole, twice, before any of it was read. For 2,000 items (2 MB) gathering the items took 6 to 9 ms and now takes 1 ms. A game's achievements are read the same way.
+- **Games are put in order by name with each name lowered once**, not once for every pair compared: 5,000 games in 0.5 to 1 ms where it took 3.4 to 4.3 ms.
+- **Scrubbing a log line** (every line is, before it is kept, shown or written) took 5 to 6 millionths of a second for a line with nothing to hide, and takes under one. The patterns that were slow to say no are asked only of a line that holds what they can't match without: the start of a Steam ID, three dots for the four numbers of an address, "::", five colons, forty key-like characters in a row, one of the cookies' names. What is hidden is the same: the result was held against 2.6's more than 30,000 times, over some 8,000 lines, each with and without names to hide.
+
+One fault, found on the way and fixed (made to happen in a test first):
+
+- **A log line could fault on digits of other scripts.** A run of digits that begins like a Steam ID (7656119…) and is seventeen bytes long, but holds digits that take two or three bytes each, was cut in the middle of one of them. Nothing IdleKit writes itself has such a run; the name of an item or a game could have.
+
+Timed and left as it is: starting up (about 170 to 190 ms until the first page shows, either way), the Library (a letter in its search takes 3 ms with 2,000 or with 5,000 games), and what each page does when left alone (5 to 25 ms of work in five seconds).
+
 ## 2.6
 
 A release of fixes. Each fault below was made to happen first (in a test, in the browser preview, or with the app run against a stand-in for Steam) and then fixed, and the same check passes now; where the same mistake sat in a second place, it was put right there too. Nothing new to learn; a few things read differently on screen.

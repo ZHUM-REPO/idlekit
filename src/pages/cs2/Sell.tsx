@@ -2,14 +2,15 @@
 // market asks and offers for it once it is ticked, a price to ask with what
 // arrives after Steam's fees, and one last look before anything is listed.
 import { RefreshCw, Search, Tag } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { MoreRows, useRowLimit } from "../../components/MoreRows";
 import { Button, Callout, Empty, Modal, Pill, TextInput, cx, smallInputClass } from "../../components/ui";
 import { api } from "../../lib/api";
 import { typedAmount, useCs2, useCs2Store } from "../../lib/cs2";
 import { money, plural, sellerReceives, suggestPrice } from "../../lib/format";
 import { useKept } from "../../lib/kept";
 import { useApp } from "../../lib/store";
-import type { Account, Cs2Depth, Cs2Item } from "../../lib/types";
+import type { Account, Cs2Depth, Cs2Item, MarketSettings, Wallet } from "../../lib/types";
 import { ItemIcon, ItemName, Line, Wear } from "./parts";
 
 /** Items that are the same in every way that sells (cases, keys, stickers) share a row; a skin has a row of its own. */
@@ -57,6 +58,133 @@ function stands(looked: Looked | undefined, now: number): boolean {
   const age = now - looked.at;
   return age < (looked.book === "reading" ? BOOK_ON_ITS_WAY_MS : failed(looked.book) ? BOOK_TRY_AGAIN_MS : BOOK_GOOD_FOR_MS);
 }
+
+/** The order book in what is known of an item, when it was read. */
+function depthIn(looked: Looked | undefined): Cs2Depth | null {
+  const b = looked?.book;
+  return b && typeof b === "object" && "currency" in b ? b : null;
+}
+
+/**
+ * What the buyer pays for one of a row: what was typed, else a price by the
+ * market strategy in Settings. Never from an order book read a while ago
+ * (`fresh` says it still stands): the market has moved since.
+ */
+function priceFor(typed: string | undefined, looked: Looked | undefined, fresh: boolean, wallet: Wallet | null, market: MarketSettings | undefined): number | null {
+  if (!wallet) return null;
+  if (typed !== undefined && typed.trim() !== "") return typedAmount(typed);
+  const d = depthIn(looked);
+  if (!d || !market || d.currency !== wallet.currency || !fresh) return null;
+  return suggestPrice(wallet, d.lowestSell, d.highestBuy, market);
+}
+
+/**
+ * One row of the table. A row is drawn again only when something of its own
+ * changes (its tick, its order book, a number typed in it): with a thousand
+ * items, a keystroke in one price box is one row's work, not a thousand's.
+ */
+const SellRow = memo(function SellRow({
+  row: r,
+  selected: sel,
+  looked: lookedAt,
+  fresh,
+  typed,
+  amount,
+  wallet,
+  market,
+  onToggle,
+  onTyped,
+  onAmount,
+}: {
+  row: Row;
+  selected: boolean;
+  looked: Looked | undefined;
+  /** What is known of its order book still stands. */
+  fresh: boolean;
+  /** What is typed in its price box, and in its "how many" box, if anything. */
+  typed: string | undefined;
+  amount: string | undefined;
+  wallet: Wallet | null;
+  market: MarketSettings | undefined;
+  onToggle: (row: Row) => void;
+  onTyped: (key: string, text: string) => void;
+  onAmount: (key: string, text: string) => void;
+}) {
+  const can = r.sellable.length > 0;
+  const looked = lookedAt?.book;
+  const d = depthIn(lookedAt);
+  const price = sel ? priceFor(typed, lookedAt, fresh, wallet, market) : null;
+  const none = looked === "reading" ? "…" : "—";
+  const about =
+    looked === undefined
+      ? undefined
+      : looked === "reading"
+        ? "Its order book is on the way"
+        : looked === "none"
+          ? "Steam has no market for this item"
+          : failed(looked)
+            ? `${looked.error}. Tick the item again to ask once more`
+            : undefined;
+  return (
+    <tr className={cx("border-t border-line first:border-t-0", sel && "bg-raised/50", !can && "opacity-70")}>
+      <td className="px-4 py-2">
+        <input type="checkbox" className="size-4 accent-[var(--ink)]" checked={sel} disabled={!can} onChange={() => onToggle(r)} aria-label={`Select ${r.item.name}`} />
+      </td>
+      <td className="py-2">
+        <div className="flex items-center gap-3">
+          <ItemIcon src={r.item.iconUrl} size={44} />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <ItemName name={r.item.name} color={r.item.color} />
+              {r.count > 1 && <span className="num flex-none text-[12px] text-faint">× {r.count}</span>}
+              {r.item.protected && <Pill tone="run">Trade protected</Pill>}
+              {!r.item.protected && !can && <Pill>Can't be sold</Pill>}
+            </div>
+            <div className="truncate text-[12px] text-faint">
+              {r.item.kind}
+              {r.item.notes.length > 0 ? ` · ${r.item.notes[0]}` : ""}
+            </div>
+          </div>
+        </div>
+      </td>
+      <td className="px-3 py-2">{r.item.float !== null ? <Wear float={r.item.float} /> : <span className="text-faint">{r.item.exterior || "—"}</span>}</td>
+      <td className="num px-3 py-2 text-right text-muted" title={about}>
+        {d ? money(d.lowestSell, d.currency) : none}
+      </td>
+      <td className="num px-3 py-2 text-right text-muted" title={about}>
+        {d ? money(d.highestBuy, d.currency) : none}
+      </td>
+      <td className="px-3 py-2 text-right">
+        {r.sellable.length > 1 ? (
+          <input
+            aria-label={`How many ${r.item.name} to sell`}
+            type="number"
+            min={1}
+            max={r.sellable.length}
+            disabled={!sel}
+            value={amount ?? "1"}
+            onChange={(e) => onAmount(r.key, e.target.value)}
+            className={cx(smallInputClass, "num w-16 text-right")}
+          />
+        ) : (
+          <span className="num text-muted">{can ? 1 : "—"}</span>
+        )}
+      </td>
+      <td className="px-3 py-2 text-right">
+        <input
+          aria-label={`Price a buyer pays for ${r.item.name}`}
+          inputMode="decimal"
+          disabled={!sel || !wallet}
+          placeholder={sel && price !== null ? (price / 100).toFixed(2) : ""}
+          value={typed ?? ""}
+          onChange={(e) => onTyped(r.key, e.target.value)}
+          className={cx(smallInputClass, "num w-24 text-right")}
+        />
+      </td>
+      <td className="num px-4 py-2 text-right">{price !== null && wallet ? money(sellerReceives(price, wallet), wallet.currency) : "—"}</td>
+    </tr>
+  );
+});
 
 function ProgressBar() {
   const p = useApp((s) => s.marketProgress);
@@ -118,6 +246,8 @@ export function SellTab({ account }: { account: Account }) {
     const q = query.trim().toLowerCase();
     return rows.filter((r) => (!onlySellable || r.sellable.length > 0) && (!q || r.item.name.toLowerCase().includes(q) || r.item.kind.toLowerCase().includes(q)));
   }, [rows, query, onlySellable]);
+  // A long table is drawn a part at a time (see MoreRows); another filter starts at its top.
+  const [limit, showMore] = useRowLimit(`${query.trim().toLowerCase()}|${onlySellable}`);
   // What is ticked and still there to sell.
   const ticked = useMemo(() => rows.filter((r) => selected.has(r.key) && r.sellable.length > 0), [rows, selected]);
 
@@ -153,20 +283,8 @@ export function SellTab({ account }: { account: Account }) {
   }, [wanted]);
 
   const lookedOf = (r: Row): Looked | undefined => books[r.item.hashName];
-  const depthOf = (r: Row): Cs2Depth | null => {
-    const b = lookedOf(r)?.book;
-    return b && typeof b === "object" && "currency" in b ? b : null;
-  };
-  /** What the buyer pays for one of a row: what was typed, else a price by the market strategy in Settings. */
-  const priceOf = (r: Row): number | null => {
-    if (!wallet) return null;
-    const own = typed[r.key];
-    if (own !== undefined && own.trim() !== "") return typedAmount(own);
-    const d = depthOf(r);
-    // Never from an order book read a while ago: the market has moved since.
-    if (!d || !settings || d.currency !== wallet.currency || !stands(lookedOf(r), now)) return null;
-    return suggestPrice(wallet, d.lowestSell, d.highestBuy, settings.market);
-  };
+  /** What the buyer pays for one of a row (see priceFor). */
+  const priceOf = (r: Row): number | null => priceFor(typed[r.key], lookedOf(r), stands(lookedOf(r), now), wallet, settings?.market);
   const amountOf = (r: Row) => {
     const n = Number(amounts[r.key] ?? "1");
     return Number.isInteger(n) ? Math.min(Math.max(n, 1), r.sellable.length) : 1;
@@ -177,23 +295,34 @@ export function SellTab({ account }: { account: Account }) {
   const listings = toList.reduce((n, x) => n + x.amount, 0);
   const receive = wallet ? toList.reduce((n, x) => n + sellerReceives(x.price, wallet) * x.amount, 0) : 0;
 
-  const toggle = (row: Row) => {
-    // Ticking an item whose order book couldn't be read asks for it again at once.
-    const looked = lookedOf(row);
-    if (!selected.has(row.key) && looked && failed(looked.book)) {
-      setBooks((b) => {
-        const { [row.item.hashName]: _gone, ...rest } = b;
-        return rest;
+  // What is ticked and known right now, for the functions below: they stay the same functions for
+  // as long as the tab is open, so a row that didn't change isn't drawn again for their sake.
+  const selectedNow = useRef(selected);
+  selectedNow.current = selected;
+  const booksNow = useRef(books);
+  booksNow.current = books;
+  const toggle = useCallback(
+    (row: Row) => {
+      // Ticking an item whose order book couldn't be read asks for it again at once.
+      const looked = booksNow.current[row.item.hashName];
+      if (!selectedNow.current.has(row.key) && looked && failed(looked.book)) {
+        setBooks((b) => {
+          const { [row.item.hashName]: _gone, ...rest } = b;
+          return rest;
+        });
+      }
+      setNow(Date.now());
+      setSelected((s) => {
+        const next = new Set(s);
+        if (next.has(row.key)) next.delete(row.key);
+        else next.add(row.key);
+        return next;
       });
-    }
-    setNow(Date.now());
-    setSelected((s) => {
-      const next = new Set(s);
-      if (next.has(row.key)) next.delete(row.key);
-      else next.add(row.key);
-      return next;
-    });
-  };
+    },
+    [setBooks],
+  );
+  const changeTyped = useCallback((key: string, text: string) => setTyped((t) => ({ ...t, [key]: text })), []);
+  const changeAmount = useCallback((key: string, text: string) => setAmounts((a) => ({ ...a, [key]: text })), []);
 
   const sell = async () => {
     setBusy(true);
@@ -294,87 +423,30 @@ export function SellTab({ account }: { account: Account }) {
               </tr>
             </thead>
             <tbody>
-              {shown.map((r) => {
-                const sel = selected.has(r.key);
-                const can = r.sellable.length > 0;
-                const looked = lookedOf(r)?.book;
-                const d = depthOf(r);
-                const price = sel ? priceOf(r) : null;
-                const none = looked === "reading" ? "…" : "—";
-                const about =
-                  looked === undefined
-                    ? undefined
-                    : looked === "reading"
-                      ? "Its order book is on the way"
-                      : looked === "none"
-                        ? "Steam has no market for this item"
-                        : failed(looked)
-                          ? `${looked.error}. Tick the item again to ask once more`
-                          : undefined;
+              {shown.slice(0, limit).map((r) => {
+                const looked = books[r.item.hashName];
                 return (
-                  <tr key={r.key} className={cx("border-t border-line first:border-t-0", sel && "bg-raised/50", !can && "opacity-70")}>
-                    <td className="px-4 py-2">
-                      <input type="checkbox" className="size-4 accent-[var(--ink)]" checked={sel} disabled={!can} onChange={() => toggle(r)} aria-label={`Select ${r.item.name}`} />
-                    </td>
-                    <td className="py-2">
-                      <div className="flex items-center gap-3">
-                        <ItemIcon src={r.item.iconUrl} size={44} />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <ItemName name={r.item.name} color={r.item.color} />
-                            {r.count > 1 && <span className="num flex-none text-[12px] text-faint">× {r.count}</span>}
-                            {r.item.protected && <Pill tone="run">Trade protected</Pill>}
-                            {!r.item.protected && !can && <Pill>Can't be sold</Pill>}
-                          </div>
-                          <div className="truncate text-[12px] text-faint">
-                            {r.item.kind}
-                            {r.item.notes.length > 0 ? ` · ${r.item.notes[0]}` : ""}
-                          </div>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-3 py-2">{r.item.float !== null ? <Wear float={r.item.float} /> : <span className="text-faint">{r.item.exterior || "—"}</span>}</td>
-                    <td className="num px-3 py-2 text-right text-muted" title={about}>
-                      {d ? money(d.lowestSell, d.currency) : none}
-                    </td>
-                    <td className="num px-3 py-2 text-right text-muted" title={about}>
-                      {d ? money(d.highestBuy, d.currency) : none}
-                    </td>
-                    <td className="px-3 py-2 text-right">
-                      {r.sellable.length > 1 ? (
-                        <input
-                          aria-label={`How many ${r.item.name} to sell`}
-                          type="number"
-                          min={1}
-                          max={r.sellable.length}
-                          disabled={!sel}
-                          value={amounts[r.key] ?? "1"}
-                          onChange={(e) => setAmounts((a) => ({ ...a, [r.key]: e.target.value }))}
-                          className={cx(smallInputClass, "num w-16 text-right")}
-                        />
-                      ) : (
-                        <span className="num text-muted">{can ? 1 : "—"}</span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2 text-right">
-                      <input
-                        aria-label={`Price a buyer pays for ${r.item.name}`}
-                        inputMode="decimal"
-                        disabled={!sel || !wallet}
-                        placeholder={sel && price !== null ? (price / 100).toFixed(2) : ""}
-                        value={typed[r.key] ?? ""}
-                        onChange={(e) => setTyped((t) => ({ ...t, [r.key]: e.target.value }))}
-                        className={cx(smallInputClass, "num w-24 text-right")}
-                      />
-                    </td>
-                    <td className="num px-4 py-2 text-right">{price !== null && wallet ? money(sellerReceives(price, wallet), wallet.currency) : "—"}</td>
-                  </tr>
+                  <SellRow
+                    key={r.key}
+                    row={r}
+                    selected={selected.has(r.key)}
+                    looked={looked}
+                    fresh={stands(looked, now)}
+                    typed={typed[r.key]}
+                    amount={amounts[r.key]}
+                    wallet={wallet}
+                    market={settings?.market}
+                    onToggle={toggle}
+                    onTyped={changeTyped}
+                    onAmount={changeAmount}
+                  />
                 );
               })}
             </tbody>
           </table>
         </div>
       )}
+      {shown.length > 0 && <MoreRows drawn={Math.min(limit, shown.length)} total={shown.length} onMore={showMore} />}
 
       {review && wallet && (
         <Modal title="List these on the market?" onClose={busy ? () => undefined : () => setReview(false)} width={520}>

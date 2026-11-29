@@ -4,7 +4,7 @@ import { GameArt } from "../components/GameArt";
 import { HiddenNotice } from "../components/HiddenNotice";
 import { Button, Callout, Empty, Field, IconButton, Modal, NumberInput, PageHeader, Select, TextInput, cx } from "../components/ui";
 import { api } from "../lib/api";
-import { appIdFrom, clock, hoursText } from "../lib/format";
+import { appIdFrom, clock, hoursText, numberText } from "../lib/format";
 import { useNow } from "../lib/hooks";
 import { useAppIds, useHiding } from "../lib/hidden";
 import { useKept, useView } from "../lib/kept";
@@ -143,7 +143,7 @@ export function LibraryPage() {
         title="Library"
         sub={
           listed
-            ? `${listed.length.toLocaleString()} games on ${account.personaName || account.accountName}`
+            ? `${numberText(listed.length)} games on ${account.personaName || account.accountName}`
             : "Loading your games…"
         }
         actions={
@@ -234,8 +234,8 @@ export function LibraryPage() {
         waitingForSteam > 0 && (
           <p className="mb-4 flex flex-wrap items-center gap-3 text-[13px] text-muted" role="status">
             {hiding.unanswered > 0
-              ? `Steam couldn't be asked about ${hiding.unanswered.toLocaleString()} ${hiding.unanswered === 1 ? "game" : "games"}, so some may be missing here.`
-              : `Asking Steam about ${hiding.checking.toLocaleString()} ${hiding.checking === 1 ? "game" : "games"}…`}
+              ? `Steam couldn't be asked about ${numberText(hiding.unanswered)} ${hiding.unanswered === 1 ? "game" : "games"}, so some may be missing here.`
+              : `Asking Steam about ${numberText(hiding.checking)} ${hiding.checking === 1 ? "game" : "games"}…`}
             {hiding.unanswered > 0 && (
               <Button size="sm" onClick={hiding.retry}>
                 Ask again

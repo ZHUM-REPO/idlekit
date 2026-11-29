@@ -196,9 +196,9 @@ pub async fn cs2_book(app: State<'_, App>, steam_id: String, hash_name: String) 
             format!(
                 "Order book of {hash_name}: {} for sale from {}, {} wanted up to {}",
                 d.sell_count,
-                d.lowest_sell.map_or("no price".into(), |p| amount(p, d.currency)),
+                d.lowest_sell.map_or_else(|| "no price".into(), |p| amount(p, d.currency)),
                 d.buy_count,
-                d.highest_buy.map_or("no price".into(), |p| amount(p, d.currency)),
+                d.highest_buy.map_or_else(|| "no price".into(), |p| amount(p, d.currency)),
             ),
         ),
         None => logbus::debug("cs2", format!("Order book of {hash_name}: Steam has no market for it")),

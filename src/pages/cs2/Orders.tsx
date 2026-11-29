@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { Button, Callout, Empty, Pill, cx } from "../../components/ui";
 import { api } from "../../lib/api";
 import { useCs2, useCs2Store } from "../../lib/cs2";
-import { money, plural } from "../../lib/format";
+import { money, numberText, plural } from "../../lib/format";
 import { useApp } from "../../lib/store";
 import type { Account, Cs2MyListing } from "../../lib/types";
 import { ItemIcon, ItemName } from "./parts";
@@ -91,7 +91,7 @@ export function OrdersTab({ account }: { account: Account }) {
       {mine.unread > 0 && (
         <div className="mb-3">
           <Callout tone="run">
-            This account has {mine.unread.toLocaleString()} more listings than IdleKit reads in one go. CS2 items among those aren't shown here: Steam's own market page has
+            This account has {numberText(mine.unread)} more listings than IdleKit reads in one go. CS2 items among those aren't shown here: Steam's own market page has
             them all.
           </Callout>
         </div>
@@ -146,7 +146,7 @@ export function OrdersTab({ account }: { account: Account }) {
               </div>
               <div className="text-right">
                 <div className="num">
-                  {o.remaining.toLocaleString()} × {money(o.price, o.currency)}
+                  {numberText(o.remaining)} × {money(o.price, o.currency)}
                 </div>
                 <div className="num text-[12px] text-faint">
                   {o.quantity > o.remaining ? `${o.quantity - o.remaining} of ${o.quantity} bought · ` : ""}up to {money(o.price * o.remaining, o.currency)}

@@ -3,7 +3,7 @@
 // listings and order book, selling from the CS2 inventory, the account's
 // listings and buy orders, and trade offers.
 import { RefreshCw, Search, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Callout, Empty, PageHeader, Select, Tabs, cx, inputClass, smallInputClass } from "../components/ui";
 import { api } from "../lib/api";
 import {
@@ -21,7 +21,7 @@ import {
   useCs2Store,
   type SearchForm,
 } from "../lib/cs2";
-import { currencyCode, plural } from "../lib/format";
+import { currencyCode, numberText, plural } from "../lib/format";
 import { useKept } from "../lib/kept";
 import { useActiveAccount, useApp } from "../lib/store";
 import type { Account, Cs2Facet, Cs2Hit, Cs2Suggestion } from "../lib/types";
@@ -141,6 +141,36 @@ function ClassSelect({
   );
 }
 
+/** The results so far and the next lot behind them, each item once. */
+function withMore(had: Cs2Hit[], more: Cs2Hit[]): Cs2Hit[] {
+  const there = new Set(had.map((h) => h.id));
+  return [...had, ...more.filter((x) => !there.has(x.id))];
+}
+
+/** One result. Drawn again only when it changes itself, not for every letter typed in the search box above it. */
+const HitRow = memo(function HitRow({ hit: h, onOpen }: { hit: Cs2Hit; onOpen: (hit: Cs2Hit) => void }) {
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(h)}
+      className="flex w-full items-center gap-4 border-t border-line px-4 py-2 text-left first:border-t-0 hover:bg-raised/60 focus-visible:bg-raised/60 focus-visible:outline-none"
+    >
+      <ItemIcon src={h.iconUrl} size={44} />
+      <span className="min-w-0 flex-1">
+        <span className="flex text-[14px]">
+          <ItemName name={h.name} color={h.color} />
+        </span>
+        <span className="block truncate text-[12px] text-faint">
+          {h.kind || "Counter-Strike 2"}
+          {h.grouped ? " · every wear" : ""}
+        </span>
+      </span>
+      <span className="num w-24 text-right text-muted">{numberText(h.listings)}</span>
+      <span className="num w-32 text-right">{h.priceText || "—"}</span>
+    </button>
+  );
+});
+
 function Browse({ account }: { account: Account }) {
   const steamId = account.steamId;
   const facets = useCs2Store((s) => s.facets);
@@ -166,7 +196,7 @@ function Browse({ account }: { account: Account }) {
       if (mine !== asked.current) return;
       setFound((had) => ({
         key,
-        hits: why === "more" && had?.key === key ? [...had.hits, ...r.results.filter((x) => !had.hits.some((h) => h.id === x.id))] : r.results,
+        hits: why === "more" && had?.key === key ? withMore(had.hits, r.results) : r.results,
         // What Steam sent, readable or not: where its next answer starts. One it couldn't be read from doesn't end the list.
         received: (why === "more" && had?.key === key ? had.received : 0) + r.received,
         lastReceived: r.received,
@@ -209,6 +239,12 @@ function Browse({ account }: { account: Account }) {
     };
   }, [typed, suggesting, steamId]);
 
+  // The same function for as long as the page is open (and before the page hands over to an item's view below).
+  const openHit = useCallback(
+    (h: Cs2Hit) => setOpen({ id: h.id, name: h.name, hashName: h.hashName, kind: h.kind, iconUrl: h.iconUrl, color: h.color, commodity: h.commodity }),
+    [setOpen],
+  );
+
   if (open) return <ItemView key={open.id} steamId={steamId} item={open} onBack={() => setOpen(null)} />;
 
   const set = (part: Partial<SearchForm>) => setForm((f) => ({ ...f, ...part }));
@@ -233,7 +269,6 @@ function Browse({ account }: { account: Account }) {
   const total = found?.total ?? 0;
   const current = found?.key === key;
   const otherCurrency = hits?.find((h) => h.currency !== 0 && h.currency !== found!.walletCurrency)?.currency;
-  const openHit = (h: Cs2Hit) => setOpen({ id: h.id, name: h.name, hashName: h.hashName, kind: h.kind, iconUrl: h.iconUrl, color: h.color, commodity: h.commodity });
 
   return (
     <div>
@@ -386,7 +421,7 @@ function Browse({ account }: { account: Account }) {
         <div className="ml-auto flex items-center gap-3">
           {hits && current && (
             <span>
-              {total === 0 ? "No items" : `${hits.length.toLocaleString()} of ${plural(Math.max(total, hits.length), "item")}`}
+              {total === 0 ? "No items" : `${numberText(hits.length)} of ${plural(Math.max(total, hits.length), "item")}`}
             </span>
           )}
           <Button size="sm" icon={<RefreshCw size={13} className={cx(loading && "animate-spin")} />} disabled={loading} onClick={() => void ask(0, "again")}>
@@ -442,25 +477,7 @@ function Browse({ account }: { account: Account }) {
                 <span className="w-32 text-right">Starting at</span>
               </div>
               {hits.map((h) => (
-                <button
-                  key={h.id}
-                  type="button"
-                  onClick={() => openHit(h)}
-                  className="flex w-full items-center gap-4 border-t border-line px-4 py-2 text-left first:border-t-0 hover:bg-raised/60 focus-visible:bg-raised/60 focus-visible:outline-none"
-                >
-                  <ItemIcon src={h.iconUrl} size={44} />
-                  <span className="min-w-0 flex-1">
-                    <span className="flex text-[14px]">
-                      <ItemName name={h.name} color={h.color} />
-                    </span>
-                    <span className="block truncate text-[12px] text-faint">
-                      {h.kind || "Counter-Strike 2"}
-                      {h.grouped ? " · every wear" : ""}
-                    </span>
-                  </span>
-                  <span className="num w-24 text-right text-muted">{h.listings.toLocaleString()}</span>
-                  <span className="num w-32 text-right">{h.priceText || "—"}</span>
-                </button>
+                <HitRow key={h.id} hit={h} onOpen={openHit} />
               ))}
             </div>
             {current && found!.received < total && found!.lastReceived > 0 && (

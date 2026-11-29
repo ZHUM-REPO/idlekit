@@ -1,7 +1,8 @@
+import { numberText } from "../lib/format";
 import type { Hiding } from "../lib/hidden";
 import { Button, Callout } from "./ui";
 
-const games = (n: number) => `${n.toLocaleString()} ${n === 1 ? "game" : "games"}`;
+const games = (n: number) => `${numberText(n)} ${n === 1 ? "game" : "games"}`;
 
 /**
  * Says why games are missing from a list while "Hide NSFW games" is on and

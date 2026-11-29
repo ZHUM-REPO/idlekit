@@ -17,6 +17,12 @@ export function waiting(p: PriceInfo | undefined): boolean {
   return !p || (p.problem === null && p.offersAt === 0);
 }
 
+/** Whether two records of plain values say the same. */
+function alike<T extends object>(a: T, b: T): boolean {
+  const keys = Object.keys(a) as (keyof T)[];
+  return keys.length === Object.keys(b).length && keys.every((k) => a[k] === b[k]);
+}
+
 /**
  * One account's market data, kept while IdleKit runs: switching between the
  * Inventory and My listings tabs, or to another page and back, doesn't ask
@@ -157,16 +163,30 @@ export const useMarketStore = create<MarketStore>((set, get) => {
     priced(steamId, wallet, known, items) {
       const d = data(steamId);
       // A wallet that is only assumed changes nothing about the one the page has, or about its not having one.
-      if (!known) wallet = d.wallet;
+      // The same wallet said again, and a price that says what is there already, stay the objects
+      // they were: what was drawn from them is not drawn again (every price comes with the wallet).
+      if (!known || alike(wallet, d.wallet)) wallet = d.wallet;
       // Prices in another currency than the wallet's are of no use: a wallet
       // in a new currency starts over.
-      const prices = d.wallet.currency === wallet.currency ? { ...d.prices } : {};
+      let prices = d.prices;
+      let copied = false;
+      if (d.wallet.currency !== wallet.currency) {
+        prices = {};
+        copied = true;
+      }
       for (const item of items) {
         const had = prices[item.marketHashName];
         // An older answer, arriving late, doesn't replace a newer one.
-        if (item.currency === wallet.currency && !(had && had.checkedAt > item.checkedAt)) prices[item.marketHashName] = item;
+        if (item.currency !== wallet.currency || (had && (had.checkedAt > item.checkedAt || alike(had, item)))) continue;
+        if (!copied) {
+          prices = { ...prices };
+          copied = true;
+        }
+        prices[item.marketHashName] = item;
       }
-      change(steamId, { wallet, walletKnown: known || d.walletKnown, prices });
+      const walletKnown = known || d.walletKnown;
+      if (wallet === d.wallet && walletKnown === d.walletKnown && prices === d.prices) return;
+      change(steamId, { wallet, walletKnown, prices });
     },
   };
 });

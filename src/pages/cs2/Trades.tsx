@@ -3,11 +3,12 @@
 // player's trade link. Nothing leaves the account before both sides of the
 // trade have been looked at once more.
 import { ExternalLink, RefreshCw, Search, Send } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
+import { MoreRows, useRowLimit } from "../../components/MoreRows";
 import { Button, Callout, Empty, Modal, Pill, Tabs, TextInput, cx, inputClass } from "../../components/ui";
 import { api, openExternal } from "../../lib/api";
 import { useCs2, useCs2Store } from "../../lib/cs2";
-import { plural } from "../../lib/format";
+import { dayAndTime, plural } from "../../lib/format";
 import { useKept } from "../../lib/kept";
 import { useApp } from "../../lib/store";
 import type { Account, Cs2Item, TradeItem, TradeOffer, TradeOutcome } from "../../lib/types";
@@ -21,7 +22,7 @@ function playerName(steamId: string): string {
 }
 
 function when(unix: number): string {
-  return unix > 0 ? new Date(unix * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+  return unix > 0 ? dayAndTime(unix) : "";
 }
 
 function Side({ title, items, empty }: { title: string; items: TradeItem[]; empty: string }) {
@@ -215,8 +216,30 @@ function OfferCard({ steamId, offer, onChanged }: { steamId: string; offer: Trad
   );
 }
 
-/** Items to pick from for one side of a new offer. */
-function Picker({
+/** One item to pick; drawn again only when its own tick changes. */
+const PickRow = memo(function PickRow({ item: it, on, first, onToggle }: { item: Cs2Item; on: boolean; first: boolean; onToggle: (assetId: string) => void }) {
+  return (
+    <label className={cx("flex cursor-pointer items-center gap-2.5 px-3 py-1.5 text-[13px]", !first && "border-t border-line", on && "bg-raised/60")}>
+      <input type="checkbox" className="size-4 accent-[var(--ink)]" checked={on} onChange={() => onToggle(it.assetId)} aria-label={`${on ? "Take out" : "Add"} ${it.name}`} />
+      <ItemIcon src={it.iconUrl} size={36} />
+      <div className="min-w-0 flex-1">
+        <div className="flex">
+          <ItemName name={it.name} color={it.color} />
+        </div>
+        <div className="flex items-center gap-2 truncate text-[12px] text-faint">
+          {it.float !== null ? <Wear float={it.float} /> : it.kind}
+        </div>
+      </div>
+    </label>
+  );
+});
+
+/**
+ * Items to pick from for one side of a new offer. Drawn again only when its
+ * own items or ticks change (not for a note being typed beside it), and a
+ * long inventory a part at a time (see MoreRows).
+ */
+const Picker = memo(function Picker({
   title,
   items,
   picked,
@@ -234,6 +257,7 @@ function Picker({
     const q = query.trim().toLowerCase();
     return q ? items.filter((i) => i.name.toLowerCase().includes(q) || i.kind.toLowerCase().includes(q)) : items;
   }, [items, query]);
+  const [limit, showMore] = useRowLimit(query.trim().toLowerCase());
   return (
     <div className="min-w-[280px] flex-1 rounded-xl border border-line bg-panel">
       <div className="flex items-center gap-2 border-b border-line px-3 py-2">
@@ -250,28 +274,26 @@ function Picker({
         <div className="px-3 py-6 text-[13px] text-muted">{empty}</div>
       ) : (
         <div className="max-h-[340px] overflow-auto">
-          {shown.map((it, i) => {
-            const on = picked.has(it.assetId);
-            return (
-              <label key={it.assetId} className={cx("flex cursor-pointer items-center gap-2.5 px-3 py-1.5 text-[13px]", i > 0 && "border-t border-line", on && "bg-raised/60")}>
-                <input type="checkbox" className="size-4 accent-[var(--ink)]" checked={on} onChange={() => onToggle(it.assetId)} aria-label={`${on ? "Take out" : "Add"} ${it.name}`} />
-                <ItemIcon src={it.iconUrl} size={36} />
-                <div className="min-w-0 flex-1">
-                  <div className="flex">
-                    <ItemName name={it.name} color={it.color} />
-                  </div>
-                  <div className="flex items-center gap-2 truncate text-[12px] text-faint">
-                    {it.float !== null ? <Wear float={it.float} /> : it.kind}
-                  </div>
-                </div>
-              </label>
-            );
-          })}
+          {shown.slice(0, limit).map((it, i) => (
+            <PickRow key={it.assetId} item={it} on={picked.has(it.assetId)} first={i === 0} onToggle={onToggle} />
+          ))}
+          <MoreRows compact drawn={Math.min(limit, shown.length)} total={shown.length} onMore={showMore} />
           {shown.length === 0 && <div className="px-3 py-4 text-[13px] text-muted">No item matches.</div>}
         </div>
       )}
     </div>
   );
+});
+
+/** What ticks or unticks one item in a set of picked ones. */
+function toggleIn(set: (f: (s: Set<string>) => Set<string>) => void): (id: string) => void {
+  return (id) =>
+    set((s) => {
+      const next = new Set(s);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
 }
 
 function asTradeItems(items: Cs2Item[]): TradeItem[] {
@@ -302,13 +324,9 @@ function NewOffer({ steamId, onSent }: { steamId: string; onSent: () => void }) 
   const theirs = partner?.items ?? [];
   const giving = mine.filter((i) => give.has(i.assetId));
   const receiving = theirs.filter((i) => receive.has(i.assetId));
-  const toggleIn = (set: (f: (s: Set<string>) => Set<string>) => void) => (id: string) =>
-    set((s) => {
-      const next = new Set(s);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  // The same two functions for as long as the dialog is open: a picker isn't drawn again for their sake.
+  const toggleGive = useMemo(() => toggleIn(setGive), []);
+  const toggleReceive = useMemo(() => toggleIn(setReceive), []);
 
   const load = async () => {
     setLoading(true);
@@ -383,10 +401,10 @@ function NewOffer({ steamId, onSent }: { steamId: string; onSent: () => void }) 
               title="Your items"
               items={mine}
               picked={give}
-              onToggle={toggleIn(setGive)}
+              onToggle={toggleGive}
               empty={inventory ? "None of your CS2 items can be traded right now." : "Loading your CS2 inventory…"}
             />
-            <Picker title={`${playerName(partner.partner)}'s items`} items={theirs} picked={receive} onToggle={toggleIn(setReceive)} empty="None of their CS2 items can be traded right now." />
+            <Picker title={`${playerName(partner.partner)}'s items`} items={theirs} picked={receive} onToggle={toggleReceive} empty="None of their CS2 items can be traded right now." />
           </div>
           <div className="mt-4 flex flex-wrap items-end gap-3">
             <label className="min-w-[280px] flex-1 text-[12px] text-muted">

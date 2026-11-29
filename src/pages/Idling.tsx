@@ -8,7 +8,7 @@ import { clock } from "../lib/format";
 import { HiddenNotice } from "../components/HiddenNotice";
 import { useHiding } from "../lib/hidden";
 import { useNow } from "../lib/hooks";
-import { EMPTY, useActiveAccount, useApp, useEnsureGames } from "../lib/store";
+import { EMPTY, namesByAppid, useActiveAccount, useApp, useEnsureGames } from "../lib/store";
 import type { IdleGame } from "../lib/types";
 
 const SOURCE_LABEL: Record<string, string> = {
@@ -34,11 +34,11 @@ export function IdlingPage() {
   const autoIdle = account?.autoIdle;
   const listedIds = useMemo(() => [...idle.map((g) => g.appid), ...(autoIdle ?? [])], [idle, autoIdle]);
   const hiding = useHiding(listedIds);
+  const names = useMemo(() => namesByAppid(games), [games]);
 
   if (!account || !settings) return null;
 
-  const nameOf = (appid: number) =>
-    games?.find((g) => g.appid === appid)?.name ?? idle.find((g) => g.appid === appid)?.name ?? `App ${appid}`;
+  const nameOf = (appid: number) => names.get(appid) ?? idle.find((g) => g.appid === appid)?.name ?? `App ${appid}`;
   const sorted = idle.filter((g) => !hiding.hides(g.appid)).sort((a, b) => a.startedAt - b.startedAt);
   const unseen = idle.length - sorted.length;
   const total = sorted.reduce((sum, g) => sum + (now - g.startedAt), 0);

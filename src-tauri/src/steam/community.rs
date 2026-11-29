@@ -34,7 +34,7 @@ pub fn parse_login_secure(input: &str) -> Result<(String, String, String)> {
     if let Some(rest) = v.strip_prefix("steamLoginSecure=") {
         v = rest.split(';').next().unwrap_or("").to_string();
     }
-    let decoded = urlencoding::decode(&v).map(|c| c.into_owned()).unwrap_or(v.clone());
+    let decoded = urlencoding::decode(&v).map(|c| c.into_owned()).unwrap_or_else(|_| v.clone());
     let (sid, token) = decoded
         .split_once("||")
         .ok_or_else(|| anyhow!("That doesn't look like a steamLoginSecure cookie (expected 7656…||token)"))?;
@@ -46,8 +46,14 @@ pub fn parse_login_secure(input: &str) -> Result<(String, String, String)> {
 }
 
 fn random_session_id() -> String {
+    use std::fmt::Write;
     let mut rng = rand::thread_rng();
-    (0..12).map(|_| format!("{:02x}", rng.gen::<u8>())).collect()
+    // Written into one text, not gathered from twelve small ones.
+    let mut id = String::with_capacity(24);
+    for _ in 0..12 {
+        let _ = write!(id, "{:02x}", rng.gen::<u8>());
+    }
+    id
 }
 
 /// A page read that never got its answer (timed out, connection reset or

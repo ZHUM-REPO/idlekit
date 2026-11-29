@@ -183,7 +183,9 @@ export function tagName(facets: Cs2Facet[] | null, facet: string, tag: string): 
 export function otherTypes(facets: Cs2Facet[] | null): string[] {
   const taken = new Set([...CLASSES.map((c) => c.type), ...QUICK_TYPES.map((q) => q.type)]);
   const all = facets?.find((f) => f.id === "Type")?.tags.map((t) => t.id) ?? Object.keys(BUILT_IN_NAMES).filter((k) => !k.startsWith("weapon_"));
-  return all.filter((t) => !taken.has(t)).sort((a, b) => tagName(facets, "Type", a).localeCompare(tagName(facets, "Type", b)));
+  // The name of each kind is looked up once, not again for every pair the sort compares.
+  const names = new Map(all.map((t) => [t, tagName(facets, "Type", t)]));
+  return all.filter((t) => !taken.has(t)).sort((a, b) => (names.get(a) ?? "").localeCompare(names.get(b) ?? ""));
 }
 
 /** Grades from the most common to the rarest, the order Steam's own filter shows them in. */

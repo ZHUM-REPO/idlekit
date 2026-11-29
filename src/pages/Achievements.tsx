@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, EyeOff, Lock, Play, Plus, RotateCcw, Search, ShieldLock, Square, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GameArt, GameIcon } from "../components/GameArt";
 import { Odometer } from "../components/Odometer";
 import {
@@ -21,10 +21,11 @@ import {
 import { api, errorText, on } from "../lib/api";
 import { dateText, typedNumber, until } from "../lib/format";
 import { HiddenNotice } from "../components/HiddenNotice";
+import { MoreRows, useRowLimit } from "../components/MoreRows";
 import { useAppIds, useHiding } from "../lib/hidden";
 import { useNow } from "../lib/hooks";
 import { useKept } from "../lib/kept";
-import { useActiveAccount, useApp, useEnsureGames } from "../lib/store";
+import { namesByAppid, useActiveAccount, useApp, useEnsureGames } from "../lib/store";
 import type { AchItem, AchView, Account, GameEntry, StatItem } from "../lib/types";
 
 type Tab = "manager" | "unlocker";
@@ -73,6 +74,38 @@ export function AchievementsPage() {
 
 // ------------------------------------------------------------ manager ---
 
+/** One game in the list on the left; drawn again only when what it shows changes. */
+const GameRow = memo(function GameRow({
+  appid,
+  name,
+  open,
+  queued,
+  onOpen,
+}: {
+  appid: number;
+  name: string;
+  /** Its achievements are the ones open. */
+  open: boolean;
+  queued: boolean;
+  onOpen: (appid: number) => void;
+}) {
+  return (
+    <li>
+      <button
+        onClick={() => onOpen(appid)}
+        className={cx(
+          "flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[13px]",
+          open ? "bg-raised text-ink" : "text-muted hover:bg-raised/60 hover:text-ink",
+        )}
+      >
+        <GameIcon appid={appid} name={name} size={24} />
+        <span className="flex-1 truncate">{name}</span>
+        {queued && <span className="lamp" title="In the unlock queue" />}
+      </button>
+    </li>
+  );
+});
+
 function Manager({ account }: { account: Account }) {
   const games = useApp((s) => s.games[account.steamId]);
   const achAppid = useApp((s) => s.achAppid);
@@ -81,13 +114,20 @@ function Manager({ account }: { account: Account }) {
   useEnsureGames(account.steamId);
   const hiding = useHiding(useAppIds(games));
 
+  // The order doesn't depend on what is searched for: the games are put in order once, and a
+  // keystroke only picks from them (a library of thousands was sorted again for every letter).
+  const ordered = useMemo(() => {
+    const fav = new Set(account.favorites);
+    return [...(games ?? [])].sort((a, b) => Number(fav.has(b.appid)) - Number(fav.has(a.appid)) || a.name.localeCompare(b.name));
+  }, [games, account.favorites]);
   const list = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const fav = new Set(account.favorites);
-    return (games ?? [])
-      .filter((g) => !hiding.hides(g.appid) && (!q || g.name.toLowerCase().includes(q) || String(g.appid) === q))
-      .sort((a, b) => Number(fav.has(b.appid)) - Number(fav.has(a.appid)) || a.name.localeCompare(b.name));
-  }, [games, query, account.favorites, hiding]);
+    return ordered.filter((g) => !hiding.hides(g.appid) && (!q || g.name.toLowerCase().includes(q) || String(g.appid) === q));
+  }, [ordered, query, hiding]);
+  const queued = useMemo(() => new Set(account.unlockQueue), [account.unlockQueue]);
+  // A long list is drawn a part at a time (see MoreRows); another search starts at its top.
+  const [limit, showMore] = useRowLimit(query.trim().toLowerCase());
+  const open = useCallback((appid: number) => go("achievements", { achAppid: appid }), [go]);
 
   // A hidden game is not opened either, however this page was reached.
   const selected = games?.find((g) => g.appid === achAppid && !hiding.hides(g.appid)) ?? null;
@@ -108,23 +148,10 @@ function Manager({ account }: { account: Account }) {
           </label>
         </div>
         <ul className="flex-1 overflow-y-auto py-1">
-          {list.map((g) => (
-            <li key={g.appid}>
-              <button
-                onClick={() => go("achievements", { achAppid: g.appid })}
-                className={cx(
-                  "flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[13px]",
-                  g.appid === achAppid ? "bg-raised text-ink" : "text-muted hover:bg-raised/60 hover:text-ink",
-                )}
-              >
-                <GameIcon appid={g.appid} name={g.name} size={24} />
-                <span className="flex-1 truncate">{g.name}</span>
-                {account.unlockQueue.includes(g.appid) && (
-                  <span className="lamp" title="In the unlock queue" />
-                )}
-              </button>
-            </li>
+          {list.slice(0, limit).map((g) => (
+            <GameRow key={g.appid} appid={g.appid} name={g.name} open={g.appid === achAppid} queued={queued.has(g.appid)} onOpen={open} />
           ))}
+          <MoreRows compact drawn={Math.min(limit, list.length)} total={list.length} onMore={showMore} />
           {games && list.length === 0 && hiding.checking + hiding.unanswered === 0 && (
             <li className="px-3 py-3 text-muted">No games match.</li>
           )}
@@ -265,6 +292,64 @@ function GamePanel({ account, game }: { account: Account; game: GameEntry }) {
   );
 }
 
+/**
+ * One achievement's row. A row is drawn again only when its own state
+ * changes: switching one of five hundred is one row's work.
+ */
+const AchRow = memo(function AchRow({
+  item: a,
+  unlocked: s,
+  changed,
+  first,
+  onToggle,
+}: {
+  item: AchItem;
+  /** As it will be: what is pending for it, else what Steam has. */
+  unlocked: boolean;
+  /** A change to it is pending. */
+  changed: boolean;
+  first: boolean;
+  onToggle: (item: AchItem, unlock: boolean) => void;
+}) {
+  return (
+    <div
+      className={cx(
+        "flex items-center gap-3.5 px-4 py-2.5",
+        !first && "border-t border-line",
+        changed && "bg-run-soft",
+      )}
+    >
+      <AchIcon item={a} unlocked={s} />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <span className={cx("truncate", s ? "text-ink" : "text-muted")}>{a.name}</span>
+          {a.hidden && (
+            <span title="Hidden achievement" className="text-faint">
+              <EyeOff size={13} />
+            </span>
+          )}
+        </div>
+        <div className="truncate text-[12px] text-faint">
+          {a.description || a.apiName}
+        </div>
+      </div>
+      <div className="w-28 flex-none text-right text-[12px] text-faint">
+        {a.achieved && a.unlockTime > 0 && !changed ? dateText(a.unlockTime) : changed ? (s ? "Will unlock" : "Will lock") : ""}
+      </div>
+      <div className="num w-14 flex-none text-right text-[13px] text-muted" title="Players who have it">
+        {a.percent != null ? `${a.percent.toFixed(1)}%` : ""}
+      </div>
+      {a.protected ? (
+        <span className="flex w-9 justify-end text-faint" title="Protected: only the game's servers can change this">
+          <ShieldLock size={16} />
+        </span>
+      ) : (
+        <Switch label={`${s ? "Lock" : "Unlock"} ${a.name}`} checked={s} onChange={(v) => onToggle(a, v)} />
+      )}
+    </div>
+  );
+});
+
 function AchievementList({
   account,
   appid,
@@ -284,13 +369,16 @@ function AchievementList({
   const run = useApp((s) => s.run);
 
   const state = (a: AchItem) => (a.apiName in pending ? pending[a.apiName] : a.achieved);
-  const toggle = (a: AchItem, v: boolean) =>
-    setPending((p) => {
-      const n = { ...p };
-      if (v === a.achieved) delete n[a.apiName];
-      else n[a.apiName] = v;
-      return n;
-    });
+  const toggle = useCallback(
+    (a: AchItem, v: boolean) =>
+      setPending((p) => {
+        const n = { ...p };
+        if (v === a.achieved) delete n[a.apiName];
+        else n[a.apiName] = v;
+        return n;
+      }),
+    [],
+  );
   const setAll = (v: boolean) =>
     setPending(() => {
       const n: Record<string, boolean> = {};
@@ -345,48 +433,9 @@ function AchievementList({
       </div>
 
       <div className="overflow-hidden rounded-xl border border-line bg-panel">
-        {shown.map((a, i) => {
-          const s = state(a);
-          const changed = a.apiName in pending;
-          return (
-            <div
-              key={a.apiName}
-              className={cx(
-                "flex items-center gap-3.5 px-4 py-2.5",
-                i > 0 && "border-t border-line",
-                changed && "bg-run-soft",
-              )}
-            >
-              <AchIcon item={a} unlocked={s} />
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className={cx("truncate", s ? "text-ink" : "text-muted")}>{a.name}</span>
-                  {a.hidden && (
-                    <span title="Hidden achievement" className="text-faint">
-                      <EyeOff size={13} />
-                    </span>
-                  )}
-                </div>
-                <div className="truncate text-[12px] text-faint">
-                  {a.description || a.apiName}
-                </div>
-              </div>
-              <div className="w-28 flex-none text-right text-[12px] text-faint">
-                {a.achieved && a.unlockTime > 0 && !changed ? dateText(a.unlockTime) : changed ? (s ? "Will unlock" : "Will lock") : ""}
-              </div>
-              <div className="num w-14 flex-none text-right text-[13px] text-muted" title="Players who have it">
-                {a.percent != null ? `${a.percent.toFixed(1)}%` : ""}
-              </div>
-              {a.protected ? (
-                <span className="flex w-9 justify-end text-faint" title="Protected: only the game's servers can change this">
-                  <ShieldLock size={16} />
-                </span>
-              ) : (
-                <Switch label={`${s ? "Lock" : "Unlock"} ${a.name}`} checked={s} onChange={(v) => toggle(a, v)} />
-              )}
-            </div>
-          );
-        })}
+        {shown.map((a, i) => (
+          <AchRow key={a.apiName} item={a} unlocked={state(a)} changed={a.apiName in pending} first={i === 0} onToggle={toggle} />
+        ))}
         {shown.length === 0 && <div className="px-4 py-6 text-muted">No achievements match.</div>}
       </div>
 
@@ -497,9 +546,13 @@ function AchIcon({ item, unlocked }: { item: AchItem; unlocked: boolean }) {
     );
   }
   return (
+    // Fetched as it comes near the part of the list in view: a game with hundreds of
+    // achievements doesn't ask Steam for hundreds of pictures at once.
     <img
       src={url}
       alt=""
+      loading="lazy"
+      decoding="async"
       onError={() => setFailed(true)}
       className={cx("size-9 flex-none rounded-md", !unlocked && "opacity-70")}
     />
@@ -649,7 +702,8 @@ function Unlocker({ account, running }: { account: Account; running: boolean }) 
   const [busy, setBusy] = useState(false);
   const [customize, setCustomize] = useState<number | null>(null);
   const us = settings.unlocker;
-  const nameOf = (appid: number) => games?.find((g) => g.appid === appid)?.name ?? `App ${appid}`;
+  const names = useMemo(() => namesByAppid(games), [games]);
+  const nameOf = (appid: number) => names.get(appid) ?? `App ${appid}`;
   const statusOf = (appid: number) => status?.games.find((g) => g.appid === appid);
   const statusGames = status?.games;
   const queue = useMemo(
@@ -839,8 +893,10 @@ function CustomizeModal({
         const locked = v.achievements.filter((a) => !a.achieved && !a.protected).map((a) => a.apiName);
         setDefaultOrder(locked);
         setOrder((o) => {
-          const kept = o.filter((x) => locked.includes(x));
-          return [...kept, ...locked.filter((x) => !kept.includes(x))];
+          const stillLocked = new Set(locked);
+          const kept = o.filter((x) => stillLocked.has(x));
+          const there = new Set(kept);
+          return [...kept, ...locked.filter((x) => !there.has(x))];
         });
       })
       .catch((e) => setError(errorText(e)));

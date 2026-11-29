@@ -8,17 +8,17 @@ use serde_json::{json, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// The same sequence on every run: a failure can be had again.
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         (self.next() % n.max(1) as u64) as usize
     }
 }
@@ -87,7 +87,7 @@ fn change(v: &mut Value, at: &mut usize, rng: &mut Rng) -> bool {
     }
 }
 
-fn mangled_json(sample: &Value, rng: &mut Rng) -> String {
+pub(crate) fn mangled_json(sample: &Value, rng: &mut Rng) -> String {
     let mut v = sample.clone();
     for _ in 0..1 + rng.below(3) {
         let mut at = rng.below(nodes(&v));
@@ -101,7 +101,7 @@ const BITS: &[&str] = &[
 ];
 
 /// A text cut short, with a piece gone, a piece twice or something put in.
-fn mangled_text(sample: &str, rng: &mut Rng) -> String {
+pub(crate) fn mangled_text(sample: &str, rng: &mut Rng) -> String {
     let cuts: Vec<usize> = sample.char_indices().map(|(i, _)| i).chain([sample.len()]).collect();
     let mut at = || cuts[rng.below(cuts.len())];
     let (a, b) = (at(), at());

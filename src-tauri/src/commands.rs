@@ -396,7 +396,7 @@ pub async fn set_account_mode(app: State<'_, App>, steam_id: String, mode: Strin
     }
     app.update_config(|c| {
         if let Some(a) = c.account_mut(&steam_id) {
-            a.mode = mode.clone();
+            a.mode.clone_from(&mode);
         }
     });
     app.emit_accounts();
@@ -693,19 +693,20 @@ pub async fn ach_open(app: State<'_, App>, steam_id: String, appid: u32) -> CmdR
         let (helper, data) = from_steam?;
         let lang = app.settings().language;
         let schema = app.steam_path().ok().and_then(|p| schema::load(&p, appid, &lang).ok());
-        let by_name: HashMap<String, &schema::SchemaAchievement> = schema
+        // The names are looked up where they lie in the schema, and the helper's
+        // answer is read where it lies: neither is copied first.
+        let by_name: HashMap<&str, &schema::SchemaAchievement> = schema
             .as_ref()
-            .map(|s| s.achievements.iter().map(|a| (a.api_name.clone(), a)).collect())
+            .map(|s| s.achievements.iter().map(|a| (a.api_name.as_str(), a)).collect())
             .unwrap_or_default();
         let achievements: Vec<AchItem> = data
             .get("achievements")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
             .into_iter()
+            .flatten()
             .filter_map(|a| {
                 let api = a.get("apiName")?.as_str()?.to_string();
-                let def = by_name.get(&api);
+                let def = by_name.get(api.as_str());
                 let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
                 let name = Some(s("name")).filter(|n| !n.is_empty()).or_else(|| def.map(|d| d.name.clone()));
                 Some(AchItem {
@@ -1367,7 +1368,7 @@ impl Reading<'_> {
                         if !self.answered {
                             self.failed_from_start += 1;
                             if self.first_problem.is_empty() {
-                                self.first_problem = why.clone();
+                                self.first_problem.clone_from(&why);
                             }
                             if self.failed_from_start >= 8 {
                                 self.broken.store(true, Ordering::SeqCst);

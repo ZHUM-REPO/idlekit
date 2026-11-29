@@ -672,8 +672,11 @@ impl App {
         store.get(&appid).cloned().unwrap_or_else(|| Self::placeholder(appid))
     }
 
+    /// By name, whatever its capitals; games of the same name stay in the
+    /// order they came. Each name is lowered once, not once for every pair
+    /// the sort compares (a library of thousands is tens of thousands of pairs).
     fn sort_by_name(list: &mut [GameEntry]) {
-        list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        list.sort_by_cached_key(|g| g.name.to_lowercase());
     }
 
     fn to_entries(owned: Vec<OwnedGame>, account: &Account, store: &HashMap<u32, String>) -> Vec<GameEntry> {
@@ -966,6 +969,24 @@ impl App {
 mod tests {
     use super::*;
     use crate::config::ManualGame;
+
+    /// Names of every kind a library has, some the same but for their capitals.
+    fn names_to_order() -> Vec<String> {
+        let words = ["Hades", "hades", "HADES", "Hades II", "élan", "Élan", "Zelda", "zebra", "10 Second Ninja", "2 Guns", "", " ", "ゲーム", "Über", "uber", "Half-Life", "Half-Life 2", "half-life", "ß", "SS", "İstanbul", "istanbul", "App 440", "app 440"];
+        (0..600usize).map(|i| if i % 4 == 0 { words[(i * 7) % words.len()].to_string() } else { format!("{} {}", words[(i * 5) % words.len()], (i * 37) % 23) }).collect()
+    }
+
+    #[test]
+    fn games_are_ordered_as_when_every_pair_compared_had_both_names_lowered() {
+        // The same order, games of one name staying as they came (the number tells them apart here).
+        let games: Vec<GameEntry> = names_to_order().into_iter().enumerate().map(|(i, name)| GameEntry { appid: i as u32, name, ..Default::default() }).collect();
+        let mut now = games.clone();
+        App::sort_by_name(&mut now);
+        let mut before = games;
+        before.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        assert_eq!(now.iter().map(|g| g.appid).collect::<Vec<_>>(), before.iter().map(|g| g.appid).collect::<Vec<_>>());
+        assert!(now.windows(2).all(|w| w[0].name.to_lowercase() <= w[1].name.to_lowercase()));
+    }
 
     #[test]
     fn unnamed_games_take_the_stores_name() {

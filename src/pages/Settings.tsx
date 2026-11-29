@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { updateProgressText } from "../components/Desktop";
 import { Button, Field, NumberInput, PageHeader, Section, Select, Switch, TextInput, cx, inputClass } from "../components/ui";
 import { openExternal } from "../lib/api";
+import { clockTime } from "../lib/format";
 import { hexColor, isLightTheme, useApp } from "../lib/store";
 import type { FarmingSettings, MarketSettings, Settings, UnlockerSettings } from "../lib/types";
 
@@ -478,7 +479,7 @@ function UpdateField() {
       )}
     </>
   ) : u.checkedAt ? (
-    `Up to date. Last checked at ${new Date(u.checkedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`
+    `Up to date. Last checked at ${clockTime(u.checkedAt)}.`
   ) : (
     "Not checked yet."
   );

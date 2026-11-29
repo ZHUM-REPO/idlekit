@@ -59,7 +59,8 @@ fn now_ms() -> i64 {
 pub fn order_games(games: &mut [FarmGame], order: &str) {
     match order {
         "leastDrops" => games.sort_by(|a, b| a.drops_remaining.cmp(&b.drops_remaining)),
-        "name" => games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        // Each name lowered once, not once for every pair compared.
+        "name" => games.sort_by_cached_key(|g| g.name.to_lowercase()),
         "playtime" => games.sort_by(|a, b| b.playtime_hours.total_cmp(&a.playtime_hours)),
         _ => games.sort_by(|a, b| b.drops_remaining.cmp(&a.drops_remaining)),
     }
@@ -501,7 +502,7 @@ async fn run(app: &App, steam_id: &str, token: &CancellationToken, st: &mut Farm
             continue;
         }
         st.phase = phase.into();
-        st.active = running.clone();
+        st.active.clone_from(&running);
         st.message = if phase == "phase1" {
             format!(
                 "Phase 1: building playtime on {} game(s) under {}h",
@@ -714,6 +715,19 @@ async fn after_farming(app: &App, steam_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn games_farmed_by_name_come_in_the_order_they_did_when_every_pair_had_both_names_lowered() {
+        let words = ["Hades", "hades", "HADES", "Hades II", "élan", "Élan", "Zelda", "zebra", "10 Second Ninja", "", "Über", "uber", "Half-Life", "half-life", "ß", "SS"];
+        let games: Vec<FarmGame> = (0..400usize)
+            .map(|i| FarmGame { appid: i as u32, name: if i % 3 == 0 { words[(i * 7) % words.len()].to_string() } else { format!("{} {}", words[(i * 5) % words.len()], (i * 37) % 19) }, ..Default::default() })
+            .collect();
+        let mut now = games.clone();
+        order_games(&mut now, "name");
+        let mut before = games;
+        before.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        assert_eq!(now.iter().map(|g| g.appid).collect::<Vec<_>>(), before.iter().map(|g| g.appid).collect::<Vec<_>>());
+    }
 
     fn g(appid: u32, drops: u32, hours: f64) -> BadgeGame {
         BadgeGame { appid, name: format!("Game {appid}"), drops_remaining: drops, playtime_hours: hours }

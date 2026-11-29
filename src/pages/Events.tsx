@@ -1,6 +1,7 @@
 import { CalendarClock, ExternalLink, RefreshCw } from "lucide-react";
 import { Button, Callout, Empty, PageHeader, Pill, Section, cx } from "../components/ui";
 import { openExternal } from "../lib/api";
+import { localDate } from "../lib/format";
 import {
   countdown,
   dayRange,
@@ -171,7 +172,7 @@ function Rows({ events, now }: { events: SteamEvent[]; now: number }) {
               )}
             >
               <span className={cx("text-[11px]", on ? "text-run" : "text-muted")}>
-                {first.toLocaleDateString([], { month: "short" })}
+                {localDate("monthShort", { month: "short" }, first.getTime())}
               </span>
               <span className="num mt-1 text-[19px] font-semibold">{first.getDate()}</span>
             </div>

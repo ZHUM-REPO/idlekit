@@ -141,7 +141,8 @@ pub fn parse_facets(text_: &str) -> Result<Vec<Facet>> {
                     color: text(t, "color"),
                 })
                 .collect();
-            tags.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+            // By name whatever its capitals, then by id; each name lowered once, not once for every pair compared.
+            tags.sort_by_cached_key(|t| (t.name.to_lowercase(), t.id.clone()));
             Some(Facet { id: id.clone(), name: f.get("localized_name").and_then(Value::as_str).unwrap_or(id).to_string(), tags })
         })
         .collect();
@@ -1335,42 +1336,60 @@ pub fn parse_old_inventory(v: &Value, context: &str, out: &mut Vec<Cs2Item>) {
     out.extend(rows.into_iter().map(|(_, item)| item));
 }
 
-async fn inventory_of(ws: &WebSession, steam_id: &str, context: &str, out: &mut Vec<Cs2Item>) -> Result<()> {
-    let mut start: Option<String> = None;
-    for _ in 0..20 {
-        let mut url = community_url(&format!("/inventory/{steam_id}/{APP}/{context}?l=english&count=2000"));
-        if let Some(s) = &start {
-            url.push_str(&format!("&start_assetid={s}"));
+/// One of the account's CS2 inventories, read to its end: what could be read
+/// of it, and how the reading ended.
+async fn inventory_of(ws: &WebSession, steam_id: &str, context: &str) -> (Vec<Cs2Item>, Result<()>) {
+    let mut out = Vec::new();
+    let read = async {
+        let mut start: Option<String> = None;
+        for _ in 0..20 {
+            let mut url = community_url(&format!("/inventory/{steam_id}/{APP}/{context}?l=english&count=2000"));
+            if let Some(s) = &start {
+                url.push_str(&format!("&start_assetid={s}"));
+            }
+            let text = ws.get_text(&url).await?;
+            let v: Value = serde_json::from_str(&text).context("inventory JSON")?;
+            if v.is_null() {
+                // Nothing in this inventory, or one that can't be seen.
+                return Ok(());
+            }
+            let (more, last) = parse_inventory_page(&v, context, &mut out);
+            if !more || last.is_none() {
+                break;
+            }
+            start = last;
+            tokio::time::sleep(Duration::from_millis(800)).await;
         }
-        let text = ws.get_text(&url).await?;
-        let v: Value = serde_json::from_str(&text).context("inventory JSON")?;
-        if v.is_null() {
-            // Nothing in this inventory, or one that can't be seen.
-            return Ok(());
-        }
-        let (more, last) = parse_inventory_page(&v, context, out);
-        if !more || last.is_none() {
-            break;
-        }
-        start = last;
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        Ok(())
     }
-    Ok(())
+    .await;
+    (out, read)
 }
 
-/// The account's CS2 items: the ones it can sell and trade, and the ones
-/// still trade protected.
-pub async fn inventory(ws: &WebSession) -> Result<Vec<Cs2Item>> {
-    let mut items = Vec::new();
-    inventory_of(ws, &ws.steam_id, CONTEXT, &mut items).await?;
-    // The protected ones are a second inventory; without it the first still counts.
-    if let Err(e) = inventory_of(ws, &ws.steam_id, CONTEXT_PROTECTED, &mut items).await {
+/// The items the account can sell and trade with the trade-protected ones
+/// after them, the two read at the same time: the wait is the longer of the
+/// two, not one after the other. Without the protected ones (a second
+/// inventory) the first still counts, with whatever of them could be read.
+async fn both_inventories(
+    own: impl std::future::Future<Output = (Vec<Cs2Item>, Result<()>)>,
+    protected: impl std::future::Future<Output = (Vec<Cs2Item>, Result<()>)>,
+) -> Result<Vec<Cs2Item>> {
+    let ((mut items, own), (mut held, protected)) = tokio::join!(own, protected);
+    own?;
+    items.append(&mut held);
+    if let Err(e) = protected {
         if community::session_ended(&e) {
             return Err(e);
         }
         crate::logbus::debug("cs2", format!("The trade-protected items couldn't be read ({e:#}); showing the others"));
     }
     Ok(items)
+}
+
+/// The account's CS2 items: the ones it can sell and trade, and the ones
+/// still trade protected.
+pub async fn inventory(ws: &WebSession) -> Result<Vec<Cs2Item>> {
+    both_inventories(inventory_of(ws, &ws.steam_id, CONTEXT), inventory_of(ws, &ws.steam_id, CONTEXT_PROTECTED)).await
 }
 
 #[cfg(test)]
@@ -1511,6 +1530,50 @@ mod tests {
         assert_eq!(parse_history(r#"{"data":null}"#).unwrap(), None);
         // Nothing sold yet: an empty history, not an error.
         assert_eq!(parse_history(r#"{"data":{"ecurrency":1,"prices":[]}}"#).unwrap().unwrap().points.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_two_cs2_inventories_are_read_at_the_same_time() {
+        // Each takes a while to answer. With the clock stood still but for the waits themselves,
+        // the time gone by is the longer wait, not the two one after the other.
+        fn slow(ids: &[&str], ms: u64, end: Result<()>) -> impl std::future::Future<Output = (Vec<Cs2Item>, Result<()>)> {
+            let items: Vec<Cs2Item> = ids.iter().map(|id| Cs2Item { asset_id: id.to_string(), ..Default::default() }).collect();
+            async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                (items, end)
+            }
+        }
+        let ids = |items: &[Cs2Item]| items.iter().map(|i| i.asset_id.clone()).collect::<Vec<_>>();
+        let started = tokio::time::Instant::now();
+        let all = both_inventories(slow(&["1", "2"], 400, Ok(())), slow(&["9"], 300, Ok(()))).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(400), "400 ms and 300 ms at the same time, not 700 ms");
+        assert_eq!(ids(&all), ["1", "2", "9"], "the account's own items first, as before");
+        // The protected ones can't be read: the others still count, with what was read of the protected ones.
+        let all = both_inventories(slow(&["1"], 10, Ok(())), slow(&["9"], 10, Err(anyhow!("Steam is busy")))).await.unwrap();
+        assert_eq!(ids(&all), ["1", "9"]);
+        // The account's own can't be read: nothing counts.
+        assert!(both_inventories(slow(&["1"], 10, Err(anyhow!("Steam is busy"))), slow(&["9"], 10, Ok(()))).await.is_err());
+        // The session ended while the protected ones were read: said so, so that a new one is made.
+        let ended = both_inventories(slow(&["1"], 10, Ok(())), slow(&[], 10, Err(community::SessionEnded.into()))).await.unwrap_err();
+        assert!(community::session_ended(&ended));
+    }
+
+    #[test]
+    fn a_filters_tags_come_by_name_whatever_its_capitals_then_by_id() {
+        // As when every pair compared had both names lowered: names the same but for their capitals go by id.
+        let facets = parse_facets(
+            r#"{"success":true,"facets":{"730_Type":{"name":"Type","localized_name":"Type","tags":{
+                "b":{"localized_name":"pistol","matches":"1"},"a":{"localized_name":"Pistol","matches":"2"},"z":{"localized_name":"agent","matches":"3"},
+                "c":{"localized_name":"PISTOL","matches":"4"},"y":{"localized_name":"Élite","matches":"5"},"x":{"localized_name":"","matches":"6"},"w":{"matches":"7"}}}}}"#,
+        )
+        .unwrap();
+        let tags = &facets[0].tags;
+        let ids: Vec<&str> = tags.iter().map(|t| t.id.as_str()).collect();
+        let mut before = tags.clone();
+        before.reverse();
+        before.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        assert_eq!(ids, before.iter().map(|t| t.id.as_str()).collect::<Vec<_>>());
+        assert_eq!(ids, ["z", "a", "b", "c", "w", "x", "y"]);
     }
 
     #[test]

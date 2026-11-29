@@ -1,14 +1,75 @@
 import type { MarketSettings, Wallet } from "./types";
+
+// Numbers, money, dates and times are written by formatters that are made
+// once and kept. `toLocaleString` with options makes a new one on every
+// call, which takes 50 to 200 microseconds where writing with a kept one
+// takes about one: a table of a thousand prices is some thousands of such
+// calls every time anything on the page changes. What is written is the
+// same either way.
+
+let grouped: Intl.NumberFormat | undefined;
+/** A whole number as this PC writes them: "12,345". What `n.toLocaleString()` gives. */
+export function numberText(n: number): string {
+  return (grouped ??= new Intl.NumberFormat()).format(n);
+}
+
+let twoDecimals: Intl.NumberFormat | undefined;
+/** `null` for a currency the formatter doesn't know. */
+const currencyFormats = new Map<string, Intl.NumberFormat | null>();
+function currencyFormat(code: string): Intl.NumberFormat | null {
+  let format = currencyFormats.get(code);
+  if (format === undefined) {
+    try {
+      format = new Intl.NumberFormat(undefined, { style: "currency", currency: code });
+    } catch {
+      format = null;
+    }
+    currencyFormats.set(code, format);
+  }
+  return format;
+}
+
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
+let zone = "";
+let zoneReadAt = 0;
+/**
+ * A moment (in milliseconds) as a date or a time of day, in this PC's
+ * language and time zone: what `toLocaleString([], options)` gives, from a
+ * formatter kept under `kind`. A formatter keeps the time zone it was made
+ * in, so the kept ones are dropped when the PC's time zone changes (looked
+ * at twice a minute at most).
+ */
+export function localDate(kind: string, options: Intl.DateTimeFormatOptions, ms: number): string {
+  const date = new Date(ms);
+  // What toLocaleString answers for no date at all; a formatter throws instead.
+  if (Number.isNaN(date.getTime())) return "Invalid Date";
+  const now = Date.now();
+  if (now - zoneReadAt > 30_000 || now < zoneReadAt) {
+    zoneReadAt = now;
+    const current = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (current !== zone) {
+      zone = current;
+      dateFormats.clear();
+    }
+  }
+  let format = dateFormats.get(kind);
+  if (!format) {
+    format = new Intl.DateTimeFormat([], options);
+    dateFormats.set(kind, format);
+  }
+  return format.format(date);
+}
+
 export function hoursText(minutes: number): string {
   if (minutes <= 0) return "Never played";
   const h = minutes / 60;
   if (h < 1) return `${minutes} min`;
-  return `${h >= 100 ? Math.round(h).toLocaleString() : h.toFixed(1)} h`;
+  return `${h >= 100 ? numberText(Math.round(h)) : h.toFixed(1)} h`;
 }
 
 export function hoursFromFloat(h: number): string {
   if (h <= 0) return "0 h";
-  return `${h >= 100 ? Math.round(h).toLocaleString() : h.toFixed(1)} h`;
+  return `${h >= 100 ? numberText(Math.round(h)) : h.toFixed(1)} h`;
 }
 
 /** Elapsed time as h:mm:ss (hours can exceed 99). */
@@ -30,12 +91,22 @@ export function until(ts: number, now = Date.now()): string {
 }
 
 export function timeOfDay(ts: number): string {
-  return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return localDate("time", { hour: "2-digit", minute: "2-digit", second: "2-digit" }, ts);
+}
+
+/** The time of day without its seconds: "9:14 PM". */
+export function clockTime(ts: number): string {
+  return localDate("clock", { hour: "numeric", minute: "2-digit" }, ts);
 }
 
 export function dateText(unixSeconds: number): string {
   if (!unixSeconds) return "";
-  return new Date(unixSeconds * 1000).toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
+  return localDate("day", { year: "numeric", month: "short", day: "numeric" }, unixSeconds * 1000);
+}
+
+/** A day and the time on it, from seconds: "Nov 26, 09:14 PM". */
+export function dayAndTime(unixSeconds: number): string {
+  return localDate("dayTime", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }, unixSeconds * 1000);
 }
 
 /** A US-dollar wallet: what is assumed until Steam has said otherwise. */
@@ -151,13 +222,10 @@ export function currencyCode(currency: number): string {
 export function money(cents: number | null | undefined, currency = 1): string {
   if (cents == null) return "—";
   const code = STEAM_CURRENCIES[currency];
-  const plain = () => (cents / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const plain = () => (twoDecimals ??= new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })).format(cents / 100);
   if (!code) return `${plain()} (currency ${currency})`;
-  try {
-    return (cents / 100).toLocaleString(undefined, { style: "currency", currency: code });
-  } catch {
-    return `${code} ${plain()}`;
-  }
+  const format = currencyFormat(code);
+  return format ? format.format(cents / 100) : `${code} ${plain()}`;
 }
 
 export function personaLabel(state: number): string {
@@ -165,5 +233,5 @@ export function personaLabel(state: number): string {
 }
 
 export function plural(n: number, one: string, many = `${one}s`): string {
-  return `${n.toLocaleString()} ${n === 1 ? one : many}`;
+  return `${numberText(n)} ${n === 1 ? one : many}`;
 }

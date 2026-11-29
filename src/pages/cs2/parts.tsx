@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { cx } from "../../components/ui";
 import { openExternal } from "../../lib/api";
 import { SSA_URL, itemColor, wearOf } from "../../lib/cs2";
-import { money } from "../../lib/format";
+import { dayAndTime, localDate, money, numberText } from "../../lib/format";
 import { useKept } from "../../lib/kept";
 import type { Cs2History } from "../../lib/types";
 
@@ -47,7 +47,7 @@ export function ItemIcon({ src, size = 40, className }: { src: string | null | u
   useEffect(() => setBroken(false), [src]);
   const box = { width: size, height: size };
   return src && !broken ? (
-    <img src={src} alt="" loading="lazy" style={box} onError={() => setBroken(true)} className={cx("flex-none rounded bg-well object-contain", className)} />
+    <img src={src} alt="" loading="lazy" decoding="async" style={box} onError={() => setBroken(true)} className={cx("flex-none rounded bg-well object-contain", className)} />
   ) : (
     <span style={box} aria-hidden="true" className={cx("flex-none rounded bg-well", className)} />
   );
@@ -227,9 +227,9 @@ export function PriceChart({ history, name }: { history: Cs2History; name: strin
   const spots = useMemo(() => thinned(history.points, Number.isFinite(days) ? newest - days * 86400 : 0), [history.points, newest, days]);
   useEffect(() => setAt(null), [range, history]);
 
-  const dateOf = (t: number) => new Date(t * 1000).toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
+  const dateOf = (t: number) => localDate("day", { year: "numeric", month: "short", day: "numeric" }, t * 1000);
   const whenOf = (t: number) =>
-    days <= 30 ? new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : dateOf(t);
+    days <= 30 ? dayAndTime(t) : dateOf(t);
   const picker = (
     <div className="flex items-center gap-1" role="group" aria-label="Stretch of time">
       {RANGES.map((r) => (
@@ -295,7 +295,7 @@ export function PriceChart({ history, name }: { history: Cs2History; name: strin
           <span className="ml-2 text-muted">
             last <span className="num text-ink">{money(last.price, history.currency)}</span>, between{" "}
             <span className="num">{money(low, history.currency)}</span> and <span className="num">{money(high, history.currency)}</span>,{" "}
-            <span className="num">{sold.toLocaleString()}</span> sold
+            <span className="num">{numberText(sold)}</span> sold
           </span>
         </div>
         {picker}
@@ -315,7 +315,7 @@ export function PriceChart({ history, name }: { history: Cs2History; name: strin
                 <tr key={s.time} className="border-t border-line">
                   <td className="px-3 py-1">{whenOf(s.time)}</td>
                   <td className="num px-3 py-1 text-right">{money(s.price, history.currency)}</td>
-                  <td className="num px-3 py-1 text-right text-muted">{s.sold.toLocaleString()}</td>
+                  <td className="num px-3 py-1 text-right text-muted">{numberText(s.sold)}</td>
                 </tr>
               ))}
             </tbody>
@@ -373,7 +373,7 @@ export function PriceChart({ history, name }: { history: Cs2History; name: strin
             >
               <div className="num text-[14px] font-semibold">{money(shown.price, history.currency)}</div>
               <div className="text-muted">
-                <span className="num">{shown.sold.toLocaleString()}</span> sold
+                <span className="num">{numberText(shown.sold)}</span> sold
               </div>
               <div className="text-faint">{whenOf(shown.time)}</div>
             </div>
