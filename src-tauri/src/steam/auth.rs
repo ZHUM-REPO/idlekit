@@ -13,7 +13,6 @@ use steam_vent::auth::{
     AuthConfirmationHandler, ConfirmationAction, ConfirmationMethod, ConfirmationMethodClass, GuardDataStore,
     UserProvidedAuthConfirmationHandler,
 };
-use steam_vent::connection::UnAuthenticatedConnection;
 use steam_vent::{Connection, ConnectionError};
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
@@ -221,7 +220,7 @@ impl AuthSessions {
                 // are for finding a Steam Guard code, not for a connection that hangs.
                 let reach = async {
                     let servers = cm.servers().await?;
-                    UnAuthenticatedConnection::connect(&servers).await
+                    super::remember::connect(&servers).await
                 };
                 let unauth = tokio::time::timeout(cm::OPEN_TIMEOUT, reach)
                     .await

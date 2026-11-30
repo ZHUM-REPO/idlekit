@@ -677,6 +677,15 @@ pub struct AchView {
     pub warning: Option<String>,
 }
 
+/// How the helper's answer starts when Steam has no stats for a game
+/// (`wait_for_stats` in helper/src/main.rs). It is what a game without
+/// achievements gets, so it is shown as that and not as a failure.
+const NOTHING_TO_READ: &str = "Steam returned no stats for this game";
+
+fn nothing_to_read(e: &anyhow::Error) -> bool {
+    e.to_string().starts_with(NOTHING_TO_READ)
+}
+
 #[tauri::command]
 pub async fn ach_open(app: State<'_, App>, steam_id: String, appid: u32) -> CmdResult<AchView> {
     app.require_local_client(&steam_id).map_err(anyhow_err)?;
@@ -690,7 +699,17 @@ pub async fn ach_open(app: State<'_, App>, steam_id: String, appid: u32) -> CmdR
             anyhow::Ok((helper, data))
         };
         let (from_steam, percents) = tokio::join!(from_steam, app.achievement_percents(appid));
-        let (helper, data) = from_steam?;
+        let (helper, data) = match from_steam {
+            Ok(read) => read,
+            // A game without achievements or stats: a plain fact to show, and
+            // nothing to keep the game running in Steam for.
+            Err(e) if nothing_to_read(&e) => {
+                logbus::info("achievements", format!("App {appid}: Steam has no achievements or stats for it"));
+                app.close_achievements(appid).await;
+                return anyhow::Ok(AchView { appid, achievements: Vec::new(), stats: Vec::new(), schema_found: false, warning: None });
+            }
+            Err(e) => return Err(e),
+        };
         let lang = app.settings().language;
         let schema = app.steam_path().ok().and_then(|p| schema::load(&p, appid, &lang).ok());
         // The names are looked up where they lie in the schema, and the helper's
@@ -2029,5 +2048,25 @@ mod tests {
         // one game, as before
         apply_to_list(&mut list, &[40], true);
         assert_eq!(list, vec![30, 50, 20, 40]);
+    }
+
+    #[test]
+    fn a_game_with_nothing_to_unlock_is_told_from_a_failure() {
+        // The helper's own words for it, as its source has them.
+        let helper = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("helper/src/main.rs")).unwrap();
+        let said = helper
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("STATS_FAILED => Err(\"")?.strip_suffix("\".into()),"))
+            .expect("the helper's answer for a game without stats");
+        assert!(nothing_to_read(&anyhow::anyhow!(said.to_string())), "{said}");
+        // Anything else that goes wrong while reading stays a failure.
+        for other in [
+            "helper for app 1422450 exited",
+            "helper for app 1422450 timed out on 'achievements'",
+            "Steam is not running",
+            "the helper said: Steam returned no stats for this game",
+        ] {
+            assert!(!nothing_to_read(&anyhow::anyhow!(other)), "{other}");
+        }
     }
 }

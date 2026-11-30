@@ -28,7 +28,10 @@ pub mod local;
 pub mod market;
 pub mod pictures;
 pub mod pricing;
+pub mod remember;
 pub mod schema;
+#[cfg(test)]
+pub mod standin;
 pub mod trade;
 pub mod vdf;
 pub mod webapi;

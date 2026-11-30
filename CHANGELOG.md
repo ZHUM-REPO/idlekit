@@ -2,6 +2,26 @@
 
 The section for the version being released becomes the text of its release page.
 
+## 2.8
+
+A release for one fault. With 2.7, IdleKit met a real Steam account for the first time (on Windows, with a new Steam install), and 38 minutes after signing in Steam no longer took the saved sign-in. Three smaller things from the same run are in here too.
+
+**After updating, sign in once more** on the Accounts page, with a password or a QR code. A sign-in saved by 2.7 or earlier is one Steam has already forgotten, and nothing brings it back.
+
+- **A saved sign-in worked for one connection only.** Signing in gives IdleKit a sign-in that is good for some 200 days. Steam took it once: for the web sign-in made right after signing in, or for a direct account's first connection. When that connection ended, Steam forgot the sign-in, and every later use was answered AccessDenied ("Steam refused the saved sign-in"). The web session made with it was turned away too, so the Market, the CS2 Market and Card Farming stopped working, and for the same reason a direct account could not have connected a second time. On the test account this was found 38 minutes after the sign-in, the next time the web session was used.
+
+  The cause is one field. The message that signs on to Steam can ask for the sign-in to be remembered, and the library IdleKit connects with (steam-vent 0.5) signs on without asking; it has no setting for it. A sign-in that was made to be kept, signed on without that field, ends with its connection. Other programs that speak Steam's protocol ask: node-steam-user sets the field on every sign-on with a saved sign-in, and SteamKit's sample says a kept sign-in needs it to work. IdleKit now opens the connection to Steam itself, the same way steam-vent opens its own, and adds the field to every sign-on on its way out. Everything else in the message is as steam-vent wrote it, byte for byte, and nothing else on the connection is touched.
+
+  How it was checked: the tests now have a stand-in for one of Steam's servers, which forgets a sign-in the way Steam did. Against it, signing on as 2.7 did is refused on the second connection in the very words of the real log (`Steam answered AccessDenied`), and signing on as 2.8 does is taken every time: three web sign-ins in a row, then a direct connection. With the fix taken out again, the same tests fail at the second connection. Each sign-on is written to the log (`signing on: asking Steam to remember this sign-in`, among the debug lines).
+
+  What is not known yet: that Steam itself now keeps the sign-in. The stand-in follows what was seen on one account and what other projects report; Steam documents none of it. The first sign-in with 2.8 on a real account is that test.
+
+- **A game without achievements is said to have none.** Opening one on the Achievements page showed a red "Couldn't read achievements" with Steam's answer under it, or, for a game with stats but no achievements, an empty list under a search box and the Unlock all, Lock all and Reset buttons. Now the first says "No achievements or stats", with **Check again**. The second says "This game has no achievements" and leaves out what had nothing to act on. A failure to read (Steam closed, no answer in time) still shows as one.
+- **A stat with only a lowest or only a highest value** reads "0 or more" or "100 or less" where it read "0 to …".
+- **Steam's Play button on a game that isn't installed**, now told in the README: after IdleKit has run such a game, Steam shows Play where Install was, until Steam is restarted. It was seen twice on the test PC, the second time on purpose: Install before, Play after idling the game for 45 seconds, Install again once Steam was restarted. It is Steam's own display, and nothing about the game is changed.
+
+Seen on the same run and left as it is for now: to an account without a web session, the Market, the CS2 Market and Card Farming show only that they need one, where the CS2 Market could show Steam's public listings.
+
 ## 2.7
 
 A release for speed. What IdleKit shows and does is as in 2.6, with one exception told below: long tables are drawn a part at a time. Every change was timed before and after on the same machine, and what the changed code gives was held against what 2.6 gave.

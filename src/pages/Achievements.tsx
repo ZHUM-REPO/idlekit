@@ -229,7 +229,7 @@ function GamePanel({ account, game }: { account: Account; game: GameEntry }) {
         </div>
         <div className="min-w-0 flex-1">
           <h2 className="heading truncate text-[20px] font-semibold leading-tight">{game.name}</h2>
-          {view && (
+          {view && view.achievements.length > 0 && (
             <div className="mt-1 flex items-center gap-3">
               <span className="text-muted">
                 <span className="num text-ink">{unlocked}</span> of <span className="num">{view.achievements.length}</span>{" "}
@@ -263,6 +263,18 @@ function GamePanel({ account, game }: { account: Account; game: GameEntry }) {
           <div className="mt-3">
             <Button size="sm" onClick={() => void load()}>
               Try again
+            </Button>
+          </div>
+        </Callout>
+      ) : view && view.achievements.length === 0 && view.stats.length === 0 ? (
+        <Callout>
+          <div className="font-medium">No achievements or stats</div>
+          <div className="mt-1 text-muted">
+            Steam has none for this game, so there is nothing to unlock here. If it got some since, check again.
+          </div>
+          <div className="mt-3">
+            <Button size="sm" onClick={() => void load()}>
+              Check again
             </Button>
           </div>
         </Callout>
@@ -395,6 +407,11 @@ function AchievementList({
   });
   const changes = Object.entries(pending);
   const toUnlock = changes.filter(([, v]) => v).length;
+
+  // A game with stats but no achievements: nothing to search, switch or reset.
+  if (items.length === 0) {
+    return <div className="rounded-xl border border-line bg-panel px-4 py-6 text-muted">This game has no achievements.</div>;
+  }
 
   return (
     <div className="pb-16">
@@ -568,6 +585,14 @@ function TrophyMark() {
   );
 }
 
+/** The values a stat may take, in words. Steam often sets only one end. */
+function statRange(min: number | null, max: number | null): string | null {
+  if (min != null && max != null) return `${min} to ${max}`;
+  if (min != null) return `${min} or more`;
+  if (max != null) return `${max} or less`;
+  return null;
+}
+
 function StatsTable({
   account,
   appid,
@@ -609,7 +634,7 @@ function StatsTable({
               const v = edits[s.name] ?? (s.value ?? "").toString();
               const rules = [
                 s.kind === "int" ? "Whole number" : "Decimal",
-                s.min != null || s.max != null ? `${s.min ?? "…"} to ${s.max ?? "…"}` : null,
+                statRange(s.min, s.max),
                 s.incrementOnly ? "Can only go up" : null,
               ].filter(Boolean);
               return (

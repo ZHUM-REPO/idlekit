@@ -14,7 +14,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use steam_vent::connection::UnAuthenticatedConnection;
 use steam_vent::{
     Connection, ConnectionError, ConnectionTrait, DiscoverOptions, EResult, LoginError, NetworkError, ServerList,
 };
@@ -507,7 +506,7 @@ impl CmManager {
         let started = Instant::now();
         let attempt = async {
             let servers = self.servers().await?;
-            let unauth = UnAuthenticatedConnection::connect(&servers).await.inspect_err(|e| {
+            let unauth = super::remember::connect(&servers).await.inspect_err(|e| {
                 logbus::debug(
                     "steam",
                     format!("{who}: couldn't reach a Steam server ({e}, after {} ms)", started.elapsed().as_millis()),
@@ -978,6 +977,42 @@ mod tests {
         assert_eq!(wait_words(15 * 60), "15 min");
         assert_eq!(wait_words(3600), "60 min");
         assert_eq!(wait_words(2 * 3600), "2 h");
+    }
+
+    #[tokio::test]
+    async fn a_saved_sign_in_makes_one_web_sign_in_after_another() {
+        // What went wrong on a real account with 2.7: the first web sign-in
+        // was made, and 38 minutes later Steam refused the saved sign-in for
+        // the second. The stand-in forgets a sign-in the same way.
+        use super::super::standin::{saved_sign_in, Standin};
+        const SID: &str = "76561197960265729";
+        let steam = Standin::start().await;
+        let path = file("kept");
+        save(&path, 0, &steam.address());
+        let cm = CmManager::new(Some(path.clone()), no_network());
+        let saved = saved_sign_in(SID.parse().unwrap(), "kept");
+        for round in 1..=3 {
+            let web = cm.mint_web_token(SID, "someone", &saved).await.unwrap_or_else(|e| panic!("web sign-in {round}: {e}"));
+            assert_eq!(super::super::jwt::decode(&web).map(|claims| claims.sub).as_deref(), Some(SID));
+            steam.ended(round).await;
+        }
+        assert_eq!((steam.web_sign_ins(), steam.sign_offs()), (3, 3));
+        let seen = steam.sign_ons();
+        assert!(seen.len() == 3 && seen.iter().all(|s| s.remembered && s.accepted && s.account == "someone"), "{seen:?}");
+
+        // A direct account's own connection signs on the same way.
+        let conn = cm.open("account …5729", "someone", &saved).await.unwrap();
+        assert!(generate_web_token(&conn, SID, &saved).await.is_ok());
+        conn.send(CMsgClientLogOff::new()).await.unwrap();
+        steam.ended(4).await;
+        assert!(steam.sign_ons().last().is_some_and(|s| s.remembered && s.accepted));
+
+        // A sign-in Steam really has thrown away (signed out everywhere) is
+        // still told apart: sign in again, in Steam's own words.
+        steam.forget(&saved);
+        let e = cm.mint_web_token(SID, "someone", &saved).await.unwrap_err();
+        assert_eq!((e.refusal, e.message.as_str()), (Refusal::SignIn, "Steam answered AccessDenied"));
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

@@ -397,6 +397,9 @@ export function createMock() {
   ];
 
   const achievements = (appid: number): AchView => {
+    // ?ach=none: a game Steam has nothing for. ?ach=stats: one with stats and no achievements.
+    const without = params.get("ach");
+    if (without === "none") return { appid, achievements: [], stats: [], schemaFound: false, warning: null };
     const items: AchItem[] = ACH_NAMES.map(([name, description], i) => ({
       apiName: `ACH_${name.toUpperCase().replace(/[^A-Z]+/g, "_")}`,
       name,
@@ -411,11 +414,11 @@ export function createMock() {
     }));
     return {
       appid,
-      achievements: items,
+      achievements: without === "stats" ? [] : items,
       stats: [
         { name: "STAT_RUNS", displayName: "Runs started", kind: "int", value: 214, min: 0, max: null, incrementOnly: true, protected: false },
         { name: "STAT_WINS", displayName: "Runs won", kind: "int", value: 37, min: 0, max: null, incrementOnly: true, protected: false },
-        { name: "STAT_DISTANCE", displayName: "Distance walked (km)", kind: "float", value: 812.4, min: 0, max: null, incrementOnly: false, protected: false },
+        { name: "STAT_DISTANCE", displayName: "Distance walked (km)", kind: "float", value: 812.4, min: null, max: 40000, incrementOnly: false, protected: false },
         { name: "STAT_RANKED", displayName: "Ranked rating", kind: "int", value: 1520, min: 0, max: 5000, incrementOnly: false, protected: true },
       ],
       schemaFound: true,
