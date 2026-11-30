@@ -4,7 +4,7 @@ import { GameArt } from "../components/GameArt";
 import { HiddenNotice } from "../components/HiddenNotice";
 import { Button, Callout, Empty, Field, IconButton, Modal, NumberInput, PageHeader, Select, TextInput, cx } from "../components/ui";
 import { api } from "../lib/api";
-import { appIdFrom, clock, hoursText, numberText } from "../lib/format";
+import { appIdFrom, clock, hoursText, numberText, plural } from "../lib/format";
 import { useNow } from "../lib/hooks";
 import { useAppIds, useHiding } from "../lib/hidden";
 import { useKept, useView } from "../lib/kept";
@@ -143,7 +143,7 @@ export function LibraryPage() {
         title="Library"
         sub={
           listed
-            ? `${numberText(listed.length)} games on ${account.personaName || account.accountName}`
+            ? `${plural(listed.length, "game")} on ${account.personaName || account.accountName}`
             : "Loading your games…"
         }
         actions={
@@ -368,8 +368,14 @@ const GameTile = memo(function GameTile({
       const t = e.target as Node;
       if (!menuRef.current?.contains(t) && !menuButtonRef.current?.contains(t)) setMenu(null);
     };
+    // Escape closes it too, as it closes a dialog.
+    const key = (e: KeyboardEvent) => e.key === "Escape" && setMenu(null);
     window.addEventListener("mousedown", close);
-    return () => window.removeEventListener("mousedown", close);
+    window.addEventListener("keydown", key);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("keydown", key);
+    };
   }, [menu]);
   const toggleMenu = () => {
     const left = tileRef.current?.getBoundingClientRect().left ?? 0;

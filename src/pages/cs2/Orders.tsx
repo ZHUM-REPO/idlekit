@@ -58,7 +58,7 @@ export function OrdersTab({ account }: { account: Account }) {
       void useCs2Store.getState().loadInventory(steamId);
       return;
     }
-    useApp.getState().toast(`Removed ${n} listing(s)`, "ok");
+    useApp.getState().toast(`Removed ${plural(n, "listing")}`, "ok");
     // What was taken off the market is back in the inventory.
     if (n > 0) void useCs2Store.getState().loadInventory(steamId);
   };

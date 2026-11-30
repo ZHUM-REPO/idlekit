@@ -471,7 +471,7 @@ export function SellTab({ account }: { account: Account }) {
           </div>
           {ticked.length > toList.length && (
             <div className="mt-3">
-              <Callout>{ticked.length - toList.length} ticked item(s) have no price yet and are left out. Type a price for them, or wait for their order book.</Callout>
+              <Callout>{plural(ticked.length - toList.length, "ticked item")} {ticked.length - toList.length === 1 ? "has" : "have"} no price yet and {ticked.length - toList.length === 1 ? "is" : "are"} left out. Type a price for them, or wait for their order book.</Callout>
             </div>
           )}
           <div className="mt-3 text-[12px] text-muted">A listing may have to be confirmed in the Steam mobile app before it shows on the market. It can be taken back under My orders.</div>

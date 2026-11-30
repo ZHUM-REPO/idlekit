@@ -411,7 +411,7 @@ impl App {
                 self.helpers.stop(appid).await;
             }
         }
-        logbus::info("achievements", format!("Closed {} open achievement list(s) while IdleKit is in the tray", open.len()));
+        logbus::info("achievements", format!("Closed {} while IdleKit is in the tray", crate::words::count(open.len(), "open achievement list")));
         logbus::emit("ach://closed", open);
     }
 
@@ -847,7 +847,7 @@ impl App {
             let found = app.art.resolve(&app.http, &language, &ask).await;
             let names: HashMap<u32, String> = found.into_iter().filter_map(|(id, art)| art.name.map(|name| (id, name))).collect();
             if !names.is_empty() {
-                logbus::info("library", format!("Steam's store named {} of {} game(s) that had no name", names.len(), ask.len()));
+                logbus::info("library", format!("Steam's store named {} of {} that had no name", names.len(), crate::words::count(ask.len(), "game")));
             }
             app.names_arrived(&names);
         });
@@ -976,7 +976,7 @@ impl App {
                 Ok(games) => {
                     logbus::info(
                         "library",
-                        format!("{}: games list read again from Steam: {} game(s) in {} ms", logbus::label(&steam_id), games.len(), started.elapsed().as_millis()),
+                        format!("{}: games list read again from Steam: {} in {} ms", logbus::label(&steam_id), crate::words::count(games.len(), "game"), started.elapsed().as_millis()),
                     );
                     logbus::emit("games://updated", steam_id);
                 }

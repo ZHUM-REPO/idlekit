@@ -8,7 +8,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Callout, Modal, inputClass } from "../../components/ui";
 import { api } from "../../lib/api";
 import { typedAmount, useCs2, useCs2Store } from "../../lib/cs2";
-import { currencyCode, money, sellerReceives } from "../../lib/format";
+import { currencyCode, money, plural, sellerReceives } from "../../lib/format";
 import type { Cs2Bought, Cs2Buyer, Cs2Depth, Cs2Listing, Cs2OrderStatus } from "../../lib/types";
 import { Agree, ItemIcon, ItemName, Line, Wear, unsureTitle } from "./parts";
 
@@ -277,7 +277,7 @@ export function BuyListingDialog({
           <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted">
             {listing.float !== null && <Wear float={listing.float} />}
             {listing.pattern !== null && <span>Pattern {listing.pattern}</span>}
-            {listing.stickers.length > 0 && <span>{listing.stickers.length} sticker(s) or charm(s)</span>}
+            {listing.stickers.length > 0 && <span>{plural(listing.stickers.length, "sticker or charm", "stickers or charms")}</span>}
           </div>
         </div>
       </div>
@@ -287,7 +287,7 @@ export function BuyListingDialog({
           <Callout tone="ok">
             <div className="font-medium">Bought for {money(total, listing.currency)}</div>
             <div className="mt-1 text-muted">
-              It is in your CS2 inventory.{holdDays > 0 ? ` Steam keeps a bought item from being traded or sold on for ${holdDays} days.` : ""}
+              It is in your CS2 inventory.{holdDays > 0 ? ` Steam keeps a bought item from being traded or sold on for ${plural(holdDays, "day")}.` : ""}
               {phase.result.balance !== null ? ` Your wallet now has ${money(phase.result.balance, listing.currency)}.` : ""}
             </div>
           </Callout>

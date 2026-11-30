@@ -5,7 +5,7 @@ import { Sidebar, Toasts, TopBar } from "./components/Shell";
 import { Button } from "./components/ui";
 import { WindowStrip } from "./components/WindowBar";
 import { inTauri, logLine } from "./lib/api";
-import { useApp } from "./lib/store";
+import { PAGE_NAMES, useApp, type Page } from "./lib/store";
 import { AccountsPage } from "./pages/Accounts";
 import { AchievementsPage } from "./pages/Achievements";
 import { Cs2MarketPage } from "./pages/Cs2Market";
@@ -24,11 +24,11 @@ let shown = false;
  * the page inside the same error boundary, so a page that fails to draw never
  * gets this line.
  */
-function Shown({ page }: { page: string }) {
+function Shown({ page }: { page: Page }) {
   useEffect(() => {
     if (shown) return;
     shown = true;
-    logLine("info", "ui", `The window is ready: showing the ${page} page`);
+    logLine("info", "ui", `The window is ready: showing the ${PAGE_NAMES[page]} page`);
   }, [page]);
   return null;
 }

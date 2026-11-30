@@ -4,7 +4,7 @@ import { Button, Callout, Empty, Modal, PageHeader, Pill, Select, Tabs, TextInpu
 import { api } from "../lib/api";
 import { HiddenNotice } from "../components/HiddenNotice";
 import { MoreRows, useRowLimit } from "../components/MoreRows";
-import { money, sellerReceives, suggestPrice, timeOfDay, typedNumber } from "../lib/format";
+import { money, plural, sellerReceives, suggestPrice, timeOfDay, typedNumber } from "../lib/format";
 import { useAppIds, useHiding } from "../lib/hidden";
 import { useKept, useView } from "../lib/kept";
 import { useMarket, useMarketStore, waiting } from "../lib/market";
@@ -674,7 +674,8 @@ function Inventory({ account }: { account: Account }) {
       {shown.length > 0 && <MoreRows drawn={Math.min(limit, sorted.length)} total={sorted.length} onMore={showMore} />}
       {unmarketable > 0 && (
         <div className="mt-3 text-[12px] text-faint">
-          {unmarketable} item type(s) hidden because Steam doesn't allow them on the market (gems, recently acquired items).
+          {plural(unmarketable, "item")} not shown: Steam doesn't take {unmarketable === 1 ? "it" : "them"} on the market (gems, items acquired
+          recently).
         </div>
       )}
 
@@ -689,7 +690,7 @@ function Inventory({ account }: { account: Account }) {
       {sellable.length > 0 && (
         <div className="sticky bottom-4 mt-4 flex items-center gap-4 rounded-xl border border-line-strong bg-panel px-4 py-3 shadow-2xl">
           <span className="text-[13px]">
-            <span className="num">{sellable.reduce((n, i) => n + qtyOf(i), 0)}</span> item(s), buyers pay{" "}
+            <span className="num">{plural(sellable.reduce((n, i) => n + qtyOf(i), 0), "item")}</span>, buyers pay{" "}
             <span className="num">{money(totalBuyer, currency)}</span>, you receive{" "}
             <span className="num text-ok">{money(totalYou, currency)}</span>
           </span>
@@ -703,7 +704,7 @@ function Inventory({ account }: { account: Account }) {
         <Modal title="List these items?" onClose={() => setConfirm(false)}>
           <div className="flex flex-col gap-4">
             <p className="text-muted">
-              IdleKit will create <span className="num text-ink">{sellable.reduce((n, i) => n + qtyOf(i), 0)}</span> listings,
+              IdleKit will create <span className="num text-ink">{plural(sellable.reduce((n, i) => n + qtyOf(i), 0), "listing")}</span>,
               pausing {settings.market.delayMs} ms between each to stay under Steam's limits. If your account uses the
               Steam Mobile Authenticator, each listing waits for you to confirm it in the app.
             </p>
@@ -747,7 +748,7 @@ function Inventory({ account }: { account: Account }) {
                   }
                 }}
               >
-                List {sellable.reduce((n, i) => n + qtyOf(i), 0)} items
+                List {plural(sellable.reduce((n, i) => n + qtyOf(i), 0), "item")}
               </Button>
             </div>
           </div>
@@ -816,7 +817,7 @@ function Listings({ account }: { account: Account }) {
               setBusy(true);
               const n = await run(null, () => api.removeListings(account.steamId, [...selected]));
               setBusy(false);
-              if (n !== undefined) useApp.getState().toast(`Removed ${n} listing(s)`, "ok");
+              if (n !== undefined) useApp.getState().toast(`Removed ${plural(n, "listing")}`, "ok");
               // Read again either way: a removal that failed halfway, or went through without an answer, still took listings off.
               void load();
               // What was taken off the market is back in the inventory.

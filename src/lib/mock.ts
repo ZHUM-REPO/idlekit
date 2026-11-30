@@ -119,7 +119,6 @@ function account(partial: Partial<Account>): Account {
     unlockSkip: {},
     unlockOrder: {},
     unlockImported: {},
-    boosterTargets: {},
     addedAt: 1730000000,
     hasToken: true,
     hasCookie: false,
@@ -210,13 +209,17 @@ export function createMock() {
   //   ?tray=0, ?autostart=1, ?platform=linux            what the system offers
   let autostart = params.get("autostart") === "1";
   const updateDemo = params.get("update");
+  // The preview shows the version it was built from ("3.0"), and offers the next one as an update.
+  const [major, minor] = __APP_VERSION__.split(".").map(Number);
+  const VERSION = `${major}.${minor}`;
+  const NEXT = minor === 9 ? `${major + 1}.0` : `${major}.${minor + 1}`;
   const update: UpdateState = {
     configured: updateDemo !== "off",
-    current: "1.5",
+    current: VERSION,
     phase: updateDemo === "downloading" ? "downloading" : "idle",
     available:
       updateDemo && updateDemo !== "off"
-        ? { version: "1.6", notes: "A sample release, for previewing how updates look." }
+        ? { version: NEXT, notes: "A sample release, for previewing how updates look." }
         : null,
     checkedAt: now - 4 * 60_000,
     error: updateDemo === "error" ? "Couldn't install the update: the connection was lost" : null,
@@ -288,7 +291,7 @@ export function createMock() {
       steamId: ME,
       running: true,
       phase: "phase2",
-      message: "Phase 2: farming 1 game(s) for drops",
+      message: "Phase 2: farming 1 game for drops",
       active: [632470],
       totalDrops: 11,
       cardsFarmed: 7,
@@ -335,17 +338,24 @@ export function createMock() {
       ],
     },
   };
+  // ?unlock=trouble: one game waits for the unlock hours, the other failed.
+  if (params.get("unlock") === "trouble") {
+    const [waits, fails] = unlock[ME].games;
+    Object.assign(waits, { message: "Outside the unlock hours", nextAt: now + 5 * 3600_000 });
+    Object.assign(fails, { status: "error", message: "Steam returned no achievements for this game. If it has some, try again in a moment" });
+  }
 
   const logs: LogLine[] = [
-    { ts: now - 3 * 3600_000, level: "info", scope: "app", message: "IdleKit 1.5 started" },
-    { ts: now - 3 * 3600_000 + 2000, level: "info", scope: "direct", message: `${ALT} connected to Steam` },
-    { ts: now - 3 * 3600_000 + 5000, level: "info", scope: "idle", message: "2 game(s) idling (auto)" },
-    { ts: now - 2 * 3600_000, level: "info", scope: "farming", message: "Phase 1: building playtime on 3 game(s) under 2h" },
+    { ts: now - 3 * 3600_000, level: "info", scope: "app", message: `IdleKit ${VERSION} started` },
+    // As the app writes them: an account by the last four digits of its Steam ID.
+    { ts: now - 3 * 3600_000 + 2000, level: "info", scope: "direct", message: `account …${ALT.slice(-4)}: connected to Steam` },
+    { ts: now - 3 * 3600_000 + 5000, level: "info", scope: "idle", message: "2 games idling (auto)" },
+    { ts: now - 2 * 3600_000, level: "info", scope: "farming", message: "Phase 1: building playtime on 3 games under 2 h" },
     { ts: now - 95 * 60_000, level: "info", scope: "farming", message: "Valheim: 1 card dropped" },
     { ts: now - 61 * 60_000, level: "warn", scope: "farming", message: "Drop check failed for 892970: HTTP 429 from steamcommunity.com" },
     { ts: now - 40 * 60_000, level: "info", scope: "unlocker", message: 'Slay the Spire: unlocked "Night shift"' },
     { ts: now - 24 * 60_000, level: "info", scope: "farming", message: "Baldur's Gate 3: all card drops received" },
-    { ts: now - 4 * 60_000, level: "info", scope: "idle", message: "1 game(s) idling (farming)" },
+    { ts: now - 4 * 60_000, level: "info", scope: "idle", message: "1 game idling (farming)" },
   ];
 
   // `?inventory=big` adds 120 more cards, for a table that scrolls and a
@@ -435,7 +445,7 @@ export function createMock() {
 
   const handlers: Record<string, (a: Record<string, any>) => unknown | Promise<unknown>> = {
     get_bootstrap: (): Bootstrap => ({
-      version: "1.5",
+      version: VERSION,
       dataDir: "C:\\Users\\you\\AppData\\Roaming\\dev.idlekit.app",
       settings,
       accounts: accounts.map(view),

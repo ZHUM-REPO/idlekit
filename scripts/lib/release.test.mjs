@@ -45,6 +45,20 @@ test("releases are named with two numbers and numbered one after another", () =>
   checkNumbering(readVersion(fs.readFileSync(path.join(root, "src-tauri/Cargo.toml"), "utf8")));
 });
 
+test("every release since 0.5 has a section of its own in the changelog", () => {
+  // A section runs until the next heading: a heading lost (as 2.8's was in
+  // 2.9) puts that version's notes on the page of the release above it.
+  const changelog = fs.readFileSync(path.join(root, "CHANGELOG.md"), "utf8");
+  const current = readVersion(fs.readFileSync(path.join(root, "src-tauri/Cargo.toml"), "utf8"));
+  const missing = [];
+  for (let v = "0.5.0"; ; v = nextVersion(v)) {
+    if (!new RegExp(`^## ${shownVersion(v).replace(/\./g, "\\.")}$`, "m").test(changelog)) missing.push(shownVersion(v));
+    if (v === current) break;
+    assert.ok(Number(v.split(".")[0]) < 100, "the current version is never reached");
+  }
+  assert.deepEqual(missing, []);
+});
+
 test("the version is set in Cargo.toml and nowhere else", () => {
   // Raising one number in one file has to be enough to make a release.
   readVersion(fs.readFileSync(path.join(root, "src-tauri/Cargo.toml"), "utf8"));

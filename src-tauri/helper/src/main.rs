@@ -85,6 +85,27 @@ fn stats_settled(callback: u8, achievements_listed: bool) -> bool {
     callback != STATS_PENDING || achievements_listed
 }
 
+/// A stat's new value as Steam takes it.
+#[derive(Debug, PartialEq)]
+enum StatValue {
+    Int(i32),
+    Float(f32),
+}
+
+/// A stat's new value as Steam takes it, or `None` for one it can't hold: a
+/// whole number past 32 bits, a decimal past what a float holds, or no number.
+fn stat_value(kind: &str, v: f64) -> Option<StatValue> {
+    if !v.is_finite() {
+        return None;
+    }
+    if kind == "float" {
+        (v.abs() <= f32::MAX as f64).then_some(StatValue::Float(v as f32))
+    } else {
+        let whole = v.round();
+        (whole >= i32::MIN as f64 && whole <= i32::MAX as f64).then_some(StatValue::Int(whole as i32))
+    }
+}
+
 /// Whether the achievement list gets [`LIST_GRACE`] to show up after the
 /// wait: when Steam said the stats are in, yet no list is there (yet).
 fn list_may_follow(callback: u8, achievements_listed: bool) -> bool {
@@ -219,10 +240,12 @@ impl Helper {
         let mut results = serde_json::Map::new();
         for r in refs {
             let Some(v) = r.value else { continue };
-            let ok = if r.kind == "float" {
-                stats.set_stat_f32(&r.name, v as f32).is_ok()
-            } else {
-                stats.set_stat_i32(&r.name, v.round() as i32).is_ok()
+            // A number Steam can't hold for the stat is refused here, never
+            // changed on the way: `as` would make 3,000,000,000 into 2,147,483,647.
+            let ok = match stat_value(&r.kind, v) {
+                Some(StatValue::Float(f)) => stats.set_stat_f32(&r.name, f).is_ok(),
+                Some(StatValue::Int(i)) => stats.set_stat_i32(&r.name, i).is_ok(),
+                None => false,
             };
             results.insert(r.name, json!(ok));
         }
@@ -346,6 +369,19 @@ mod tests {
         // older clients, and the helper's own request: the callback, whatever it says
         assert!(stats_settled(STATS_OK, false));
         assert!(stats_settled(STATS_FAILED, false));
+    }
+
+    #[test]
+    fn a_stat_value_steam_cant_hold_is_refused_not_changed() {
+        assert_eq!(stat_value("int", 42.0), Some(StatValue::Int(42)));
+        assert_eq!(stat_value("int", 2_147_483_647.0), Some(StatValue::Int(i32::MAX)));
+        assert_eq!(stat_value("int", -2_147_483_648.0), Some(StatValue::Int(i32::MIN)));
+        assert_eq!(stat_value("int", 3_000_000_000.0), None, "never 2,147,483,647 in its place");
+        assert_eq!(stat_value("int", -3_000_000_000.0), None);
+        assert_eq!(stat_value("float", 1.5), Some(StatValue::Float(1.5)));
+        assert_eq!(stat_value("float", 1e300), None);
+        assert_eq!(stat_value("int", f64::NAN), None);
+        assert_eq!(stat_value("float", f64::INFINITY), None);
     }
 
     #[test]

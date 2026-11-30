@@ -13,6 +13,7 @@ mod state;
 mod steam;
 mod sync;
 mod updates;
+mod words;
 
 use config::Account;
 use state::App;
@@ -136,6 +137,7 @@ async fn startup(app: App, handle: AppHandle) {
     let cfg = app.config();
     let s = cfg.settings.clone();
     logbus::info("app", format!("IdleKit {} started", updates::shown(env!("CARGO_PKG_VERSION"))));
+    logbus::debug("app", format!("Steam's web pages are asked the way Chrome {} on Windows asks them", steam::webapi::browser_major()));
     // With "install updates by itself" on, the first look for a newer version
     // comes before anything is started: a newer version is installed while
     // nothing runs. Direct accounts connect once it is over too (it takes
@@ -279,7 +281,9 @@ pub fn run() {
             // as the PC's web view (WebView2 and Chrome share their numbers).
             // Before any client is made, since each takes it when it is made.
             let webview = tauri::webview_version().unwrap_or_else(|_| "unknown".into());
-            let browser = if cfg!(windows) { steam::webapi::use_browser_version(&webview) } else { steam::webapi::browser_major() };
+            if cfg!(windows) {
+                steam::webapi::use_browser_version(&webview);
+            }
             let state = App::new(data_dir.clone(), pictures_dir);
             // Names first, so nothing written to the file can carry one.
             state.hide_names();
@@ -299,7 +303,6 @@ pub fn run() {
                     if std::env::args().any(|arg| arg == desktop::AUTOSTART_ARG) { "yes" } else { "no" },
                 ),
             );
-            logbus::debug("app", format!("Steam's web pages are asked the way Chrome {browser} on Windows asks them"));
             if let Ok(res) = app.path().resource_dir() {
                 state.helpers.add_lib_dir(res.join("resources"));
                 state.helpers.add_lib_dir(res);

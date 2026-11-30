@@ -19,7 +19,7 @@ import {
   inputClass,
 } from "../components/ui";
 import { api, errorText, on } from "../lib/api";
-import { dateText, typedNumber, until } from "../lib/format";
+import { clockTime, dateText, plural, timeText, typedNumber, until } from "../lib/format";
 import { HiddenNotice } from "../components/HiddenNotice";
 import { MoreRows, useRowLimit } from "../components/MoreRows";
 import { useAppIds, useHiding } from "../lib/hidden";
@@ -491,7 +491,7 @@ function AchievementList({
                   useApp
                     .getState()
                     .toast(
-                      failed ? `${failed} change(s) were refused by Steam` : `Applied ${changes.length} change(s)`,
+                      failed ? `${plural(failed, "change")} ${failed === 1 ? "was" : "were"} refused by Steam` : `Applied ${plural(changes.length, "change")}`,
                       failed ? "error" : "ok",
                     );
                   setPending({});
@@ -593,6 +593,23 @@ function TrophyMark() {
   );
 }
 
+/** The most a whole-number stat can hold in Steam, either way. */
+const INT_MAX = 2_147_483_647;
+
+/**
+ * Why a number doesn't fit a stat's rules, or null when it does: past what
+ * Steam can hold, outside the stat's range, or lower than it is when it can
+ * only go up. Steam would refuse such a value, or the number would be changed
+ * on the way.
+ */
+export function statProblem(s: StatItem, n: number): string | null {
+  if (s.kind === "int" ? n < -INT_MAX - 1 || n > INT_MAX : !(Math.abs(n) <= 3.4e38)) return "too large a number for this stat";
+  if (s.min != null && n < s.min) return `it can't be less than ${s.min}`;
+  if (s.max != null && n > s.max) return `it can't be more than ${s.max}`;
+  if (s.incrementOnly && s.value != null && n < s.value) return `it can only go up from ${s.value}`;
+  return null;
+}
+
 /** The values a stat may take, in words. Steam often sets only one end. */
 function statRange(min: number | null, max: number | null): string | null {
   if (min != null && max != null) return `${min} to ${max}`;
@@ -618,14 +635,22 @@ function StatsTable({
   if (stats.length === 0) {
     return <Empty title="No stats to show" body="This game has no stats, or Steam's local stats file for it wasn't found." />;
   }
-  // What is typed counts once it is a number of the stat's kind; anything else is pointed out and never sent.
+  // What is typed counts once it is a number of the stat's kind that fits its
+  // rules; anything else is pointed out, with why, and never sent.
   const typed = (s: StatItem, v: string) => typedNumber(v, s.kind === "int" ? 0 : 6, true);
+  const why = (s: StatItem, v: string): string | null => {
+    const n = typed(s, v);
+    if (n === null) return s.kind === "int" ? "A whole number goes here" : "A number goes here";
+    return statProblem(s, n);
+  };
   const entries = Object.entries(edits).flatMap(([name, v]) => {
     const s = stats.find((x) => x.name === name);
-    return s && v.trim() !== "" ? [{ name, stat: s, value: typed(s, v) }] : [];
+    return s && v.trim() !== "" ? [{ name, stat: s, value: typed(s, v), problem: why(s, v) }] : [];
   });
-  const invalid = entries.filter((e) => e.value === null);
-  const changed = entries.filter((e): e is { name: string; stat: StatItem; value: number } => e.value !== null && e.value !== e.stat.value);
+  const invalid = entries.filter((e) => e.problem !== null);
+  const changed = entries.filter(
+    (e): e is { name: string; stat: StatItem; value: number; problem: null } => e.problem === null && e.value !== null && e.value !== e.stat.value,
+  );
   return (
     <div className="pb-16">
       <div className="overflow-x-auto rounded-xl border border-line bg-panel">
@@ -661,13 +686,13 @@ function StatsTable({
                     ) : (
                       <input
                         aria-label={`Value for ${s.displayName}`}
-                        aria-invalid={v.trim() !== "" && typed(s, v) === null}
-                        title={v.trim() !== "" && typed(s, v) === null ? (s.kind === "int" ? "A whole number goes here" : "A number goes here") : undefined}
+                        aria-invalid={v.trim() !== "" && why(s, v) !== null}
+                        title={v.trim() !== "" ? (why(s, v) ?? undefined) : undefined}
                         value={v}
                         inputMode="decimal"
                         onChange={(e) => setEdits((x) => ({ ...x, [s.name]: e.target.value }))}
                         className={cx(inputClass, "num w-32 text-right")}
-                        style={v.trim() !== "" && typed(s, v) === null ? { borderColor: "var(--color-bad)" } : undefined}
+                        style={v.trim() !== "" && why(s, v) !== null ? { borderColor: "var(--color-bad)" } : undefined}
                       />
                     )}
                   </td>
@@ -682,13 +707,17 @@ function StatsTable({
           <span className="text-[13px]">
             {changed.length > 0 && (
               <>
-                <span className="num">{changed.length}</span> stat(s) changed
+                <span className="num">{plural(changed.length, "stat")}</span> changed
               </>
             )}
             {invalid.length > 0 && (
               <span className="text-bad">
                 {changed.length > 0 ? ". " : ""}
-                {invalid.length === 1 ? `What is typed for ${invalid[0].stat.displayName} isn't a ${invalid[0].stat.kind === "int" ? "whole " : ""}number` : `${invalid.length} values aren't numbers`}
+                {invalid.length === 1
+                  ? invalid[0].value === null
+                    ? `What is typed for ${invalid[0].stat.displayName} isn't a ${invalid[0].stat.kind === "int" ? "whole " : ""}number`
+                    : `${invalid[0].stat.displayName}: ${invalid[0].problem}`
+                  : `${invalid.length} values don't fit their stats' rules`}
               </span>
             )}
           </span>
@@ -706,7 +735,7 @@ function StatsTable({
                 const r = await run(null, () => api.achSetStats(account.steamId, appid, payload));
                 if (r) {
                   const failed = Object.values(r.results).filter((ok) => !ok).length;
-                  useApp.getState().toast(failed ? `${failed} stat(s) were refused` : "Stats saved", failed ? "error" : "ok");
+                  useApp.getState().toast(failed ? `${plural(failed, "stat")} ${failed === 1 ? "was" : "were"} refused by Steam` : "Stats saved", failed ? "error" : "ok");
                   setEdits({});
                   await onChanged();
                 }
@@ -783,7 +812,7 @@ function Unlocker({ account, running }: { account: Account; running: boolean }) 
               <div className="text-muted">
                 Unlocks one achievement at a time with a random {us.minDelayMinutes}–{us.maxDelayMinutes} minute gap,{" "}
                 {orderLabel}
-                {us.scheduleEnabled ? `, only between ${us.scheduleStart} and ${us.scheduleEnd}` : ""}. Protected
+                {us.scheduleEnabled ? `, only between ${timeText(us.scheduleStart)} and ${timeText(us.scheduleEnd)}` : ""}. Protected
                 achievements are always skipped.{" "}
                 <button className="text-ink underline decoration-line-strong underline-offset-4 hover:decoration-ink" onClick={() => go("settings")}>
                   Change pacing
@@ -855,6 +884,13 @@ function Unlocker({ account, running }: { account: Account; running: boolean }) 
                       .filter(Boolean)
                       .join(", ") || "Default order and pacing"}
                   </div>
+                  {/* What the unlocker has to say about this game: why it failed, or what it waits for. */}
+                  {st?.message && (
+                    <div className={cx("mt-0.5 text-[12px]", st.status === "error" ? "text-bad" : "text-muted")}>
+                      {st.message}
+                      {st.status === "waiting" && st.nextAt > now && st.message.startsWith("Outside the unlock hours") ? `; resumes at ${clockTime(st.nextAt)}` : ""}
+                    </div>
+                  )}
                 </div>
                 {st && st.total > 0 && (
                   <span className="num text-[13px] text-muted">

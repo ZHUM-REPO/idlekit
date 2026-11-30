@@ -97,7 +97,6 @@ export interface Account {
   unlockSkip: Record<string, string[]>;
   unlockOrder: Record<string, string[]>;
   unlockImported: Record<string, ImportedTiming[]>;
-  boosterTargets: Record<string, number>;
   addedAt: number;
   hasToken: boolean;
   hasCookie: boolean;

@@ -6,11 +6,22 @@
 //
 //   useKept  - until IdleKit closes: search text and other passing choices
 //   useView  - across restarts too, saved with the settings: filters, sort, tabs
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useApp } from "./store";
 import type { ViewSettings } from "./types";
 
 const kept = new Map<string, unknown>();
+/** The pages showing each kept value, told when it is set from outside them. */
+const showing = new Map<string, Set<(value: unknown) => void>>();
+
+/**
+ * Sets a kept value from outside its page: the top bar's Unlocker opens the
+ * Achievements page on its Unlocker tab. A page showing it now changes too.
+ */
+export function keep<T>(key: string, value: T) {
+  kept.set(key, value);
+  showing.get(key)?.forEach((show) => show(value));
+}
 
 /**
  * Like useState, but the value is there again the next time the page is opened, until IdleKit closes.
@@ -26,6 +37,15 @@ export function useKept<T>(key: string, initial: T): [T, (next: T | ((prev: T) =
     now = { key, value: kept.has(key) ? (kept.get(key) as T) : initial };
     setHeld(now);
   }
+  useEffect(() => {
+    const show = (value: unknown) => setHeld({ key, value: value as T });
+    let shown = showing.get(key);
+    if (!shown) showing.set(key, (shown = new Set()));
+    shown.add(show);
+    return () => {
+      shown.delete(show);
+    };
+  }, [key]);
   const set = useCallback(
     (next: T | ((prev: T) => T)) => {
       // Kept at once, from what is kept now: an answer that arrives after the page was left, or for

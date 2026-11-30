@@ -549,12 +549,12 @@ async fn run(app: &App, steam_id: &str, token: &CancellationToken, st: &mut Farm
         st.active.clone_from(&running);
         st.message = if phase == "phase1" {
             format!(
-                "Phase 1: building playtime on {} game(s) under {}h",
-                running.len(),
+                "Phase 1: building playtime on {} under {} h",
+                crate::words::count(running.len(), "game"),
                 settings.threshold_hours
             )
         } else {
-            format!("Phase 2: farming {} game(s) for drops", running.len())
+            format!("Phase 2: farming {} for drops", crate::words::count(running.len(), "game"))
         };
         if setbacks.outage > 0 {
             st.message.push_str(". Steam's pages didn't answer the last check; still idling");
@@ -599,10 +599,13 @@ async fn run(app: &App, steam_id: &str, token: &CancellationToken, st: &mut Farm
                     last_full_scan = Instant::now();
                     let fresh: HashMap<u32, BadgeGame> = badges.into_iter().map(|b| (b.appid, b)).collect();
                     for g in st.games.iter_mut() {
+                        let before = g.drops_remaining;
                         match fresh.get(&g.appid) {
                             Some(b) => {
                                 if b.drops_remaining < g.drops_remaining {
-                                    st.cards_farmed += g.drops_remaining - b.drops_remaining;
+                                    let got = g.drops_remaining - b.drops_remaining;
+                                    st.cards_farmed += got;
+                                    logbus::info("farming", format!("{}: {} dropped", g.name, cards_word(got)));
                                 }
                                 g.drops_remaining = b.drops_remaining;
                                 if b.playtime_hours > 0.0 {
@@ -612,6 +615,9 @@ async fn run(app: &App, steam_id: &str, token: &CancellationToken, st: &mut Farm
                             None => g.drops_remaining = 0,
                         }
                         if g.drops_remaining == 0 && g.status != "skipped" {
+                            if before > 0 && g.status != "done" {
+                                logbus::info("farming", format!("{}: all card drops received", g.name));
+                            }
                             g.status = "done".into();
                         }
                     }

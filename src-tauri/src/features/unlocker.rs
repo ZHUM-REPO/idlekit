@@ -225,7 +225,7 @@ impl UnlockerManager {
                                     a.unlock_queue.retain(|x| *x != appid);
                                 }
                             }),
-                            Err(e) => logbus::error("unlocker", format!("{appid}: {e:#}")),
+                            Err(e) => logbus::error("unlocker", format!("{}: {e:#}", app.game_name(&sid, appid))),
                             _ => {}
                         }
                     }
@@ -236,7 +236,7 @@ impl UnlockerManager {
                 let mut st = shared.locked();
                 st.running = false;
                 st.phase = if token.is_cancelled() { "stopped" } else { "done" }.into();
-                st.message = format!("{} achievement(s) unlocked", st.unlocked);
+                st.message = format!("{} unlocked", crate::words::count(st.unlocked, "achievement"));
             }
             emit(&shared);
             app.emit_accounts();
@@ -355,7 +355,7 @@ async fn unlock_game(
     if todo.is_empty() {
         return Ok(true);
     }
-    logbus::info("unlocker", format!("{name}: {} achievement(s) to unlock", todo.len()));
+    logbus::info("unlocker", format!("{name}: {} to unlock", crate::words::count(todo.len(), "achievement")));
 
     for i in 0..todo.len() {
         let delay = delay_for(i, &todo, imported, &us, &mut rand::thread_rng());
@@ -371,13 +371,19 @@ async fn unlock_game(
             if let (Some(start), Some(end)) = (parse_hhmm(&us.schedule_start), parse_hhmm(&us.schedule_end)) {
                 let wait = secs_until_window(chrono::Local::now().time(), start, end);
                 if wait > 0 {
+                    // The window adds when it resumes, in the PC's own way of writing times.
                     update(shared, appid, |g| {
-                        g.message = format!("Outside the unlock window; resuming at {}", us.schedule_start);
+                        g.message = "Outside the unlock hours".into();
                         g.next_at = now_ms() + wait * 1000;
                     });
+                    logbus::info(
+                        "unlocker",
+                        format!("{name}: outside the unlock hours ({}–{}); waiting {} min", us.schedule_start, us.schedule_end, (wait as u64).div_ceil(60)),
+                    );
                     if !sleep_or_cancel(Duration::from_secs(wait as u64 + 5), token).await {
                         return Ok(false);
                     }
+                    update(shared, appid, |g| g.message.clear());
                 }
             }
         }

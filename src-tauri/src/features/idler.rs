@@ -242,7 +242,7 @@ impl Idler {
         }
         let ok = results.iter().filter(|r| r.ok).count();
         if ok > 0 {
-            logbus::info("idle", format!("{ok} game(s) idling ({source})"));
+            logbus::info("idle", format!("{} idling ({source})", crate::words::count(ok, "game")));
         }
         self.emit(steam_id);
         Ok(results)
@@ -275,7 +275,7 @@ impl Idler {
             self.emit(steam_id);
             return Ok(());
         }
-        logbus::info("idle", format!("{} game(s) stopped ({})", removed.len(), source.unwrap_or("all")));
+        logbus::info("idle", format!("{} stopped ({})", crate::words::count(removed.len(), "game"), source.unwrap_or("all")));
         let mode = app.account(steam_id).map(|a| a.mode).unwrap_or_default();
         if mode == "direct" {
             app.cm.set_games(steam_id, self.appids(steam_id)).await?;
@@ -336,11 +336,6 @@ impl Idler {
             if let Err(e) = self.stop(app, &sid, &[appid], Some("booster")).await {
                 logbus::warn("booster", format!("{e:#}"));
             }
-            app.update_config(|c| {
-                if let Some(a) = c.account_mut(&sid) {
-                    a.booster_targets.remove(&appid);
-                }
-            });
         }
     }
 }

@@ -2,6 +2,36 @@
 
 The section for the version being released becomes the text of its release page.
 
+## 3.0
+
+Fixes for what a second bug hunt found in 2.9: on the Windows PC with the real Steam account, in every page of the browser preview at the smallest window and a large one, and in the code. Nothing was bought, listed or traded.
+
+First, what 2.9 settled on the real account: **the CS2 Market works.** With requests shaped the way Chrome sends them, Steam answered the search, an item's page (listings, order book, price history) and the wallet on the first try, so the ask without the sign-in never had to happen. 2.8 updated itself to 2.9, Lethal Company's achievements opened in 2.4 seconds (8.1 before), and the games list was read again by itself.
+
+- **Number boxes in Settings changed what was typed while it was typed.** Each key put the box's limits on what was in it so far: clearing "Check for drops every" made it 1 at once, so typing 5 gave 15; "0.5" couldn't be typed into "Imported timing speed" (the 0 became 0.05 straight away, and the rest went after it); and 1000 typed into "Time between market requests" gave 30000. A box now keeps what is typed as typed, a number within its limits counts at once, and the limits are put on what is left when the box loses the focus (a 0 left in "Imported timing speed" becomes 0.05 then).
+- **Dialogs put the keyboard focus on their Close button.** In "Add a game by AppID" typing 440 went nowhere, and Enter closed the dialog. The keys now go to a dialog's first box (the AppID, the hours to boost, a buy order's price), or to its first button when it has no box; never to the close button in its corner.
+- **Card Farming forgot a badge check as soon as another page was opened**: back on the page it said "No badge data yet", next to "0 card drops left". What the last check found is kept until IdleKit closes, unless a run started since says more.
+- **The unlocker never said why a game failed**, only "Error", and waiting for the unlock hours showed as a long countdown with no reason given. Each game in the queue now says what the unlocker has to say about it ("Steam returned no achievements for this game…", "Outside the unlock hours; resumes at 6:00 PM"), and its log line names the game, not its number.
+- **Stats outside a stat's rules were sent to Steam.** The table said "0 to 50000", yet 60000 was sent; a stat that can only go up could be lowered; and a whole number past 2,147,483,647 was quietly changed into 2,147,483,647 on the way. A value that doesn't fit is now pointed out with why ("it can't be more than 50000", "it can only go up from 214") and isn't sent, and the helper refuses a number it can't hold rather than changing it.
+- **Switching games fast in the Achievement Manager could leave the first one running in Steam**, when its list was closed before its game had started. A list closed while it opens now stops its game again.
+- In the window:
+  - **Escape** closes a game card's menu in the Library and the account menu in the top bar, as it closes a dialog.
+  - **The top bar's Unlocker** opens the Achievements page on its Unlocker tab, whichever tab was open last.
+  - **"Steam client, signed in to steam"**: Steam has its capital S again, there and in the account menu.
+  - **Counts in words**: "farming 1 game for drops", "1 item, buyers pay…", "List 1 item", "Removed 2 listings", "2 stats changed", where it said "game(s)", "1 items" or "1 drops left".
+  - **The unlock hours** are written the way the PC writes times ("only between 6:00 PM and 11:30 PM"), as Settings shows them.
+  - **Settings in a narrow window** sets the dark themes three and three, not five and one.
+- In `log.txt`:
+  - **What is in the Steam Wallet is no longer written down.** The wallet's line says which currency it is in and whether Steam gave the balance, and a purchase the wallet is too small for is written as "The wallet has less than this costs (SAR 31.94)". The window still shows the balance where it did.
+  - Pages by their names: "Open the CS2 Market page", not "Open the cs2 page".
+  - "IdleKit 3.0 started" is a run's first line again, ahead of the line on the Chrome version.
+  - Counts in words here too: "2 games idling", "Read the buy orders of 1 item", where it said "(s)".
+  - Phase 1 of card farming writes down the drops its badge checks find ("Valheim: 1 card dropped", "all card drops received"), as phase 2 did.
+- Smaller things:
+  - A playtime boost's target is no longer written to the settings: nothing read it, and one stopped by hand stayed there for good. Settings saved by an earlier version lose it at their next save.
+  - The changelog had lost 2.8's heading, so 2.9's release page carried 2.8's notes too. A test now checks that every release has a section of its own.
+  - The browser preview shows the version it was built from, and its sample log names accounts as the app does.
+
 ## 2.9
 
 Fixes for what a full test of 2.8 on a real Steam account found. Every page was opened and used, on Windows, with the Steam client signed in; nothing was bought, listed or traded. One fault left the CS2 Market without results; the rest are smaller.
@@ -36,6 +66,7 @@ First, what held: **2.8's saved sign-in.** 39 minutes after signing in (2.7's wa
   - Unlock rates aren't asked for a game without achievements (Steam answered 403 each time).
   - The window's Restore button is logged as restore, not as maximize.
 
+## 2.8
 
 A release for one fault. With 2.7, IdleKit met a real Steam account for the first time (on Windows, with a new Steam install), and 38 minutes after signing in Steam no longer took the saved sign-in. Three smaller things from the same run are in here too.
 

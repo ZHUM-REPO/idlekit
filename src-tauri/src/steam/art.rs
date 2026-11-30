@@ -304,7 +304,7 @@ impl ArtResolver {
                         self.warned_at.store(now, Ordering::Relaxed);
                         logbus::warn("art", format!("Game pictures couldn't be looked up, so some may be missing: {e:#}"));
                     } else {
-                        logbus::debug("art", format!("{} game(s) not looked up: {e:#}", batch.len()));
+                        logbus::debug("art", format!("{} not looked up: {e:#}", crate::words::count(batch.len(), "game")));
                     }
                     // Steam is unreachable or unhappy; don't hammer it with the remaining batches.
                     break;

@@ -235,8 +235,6 @@ pub struct Account {
     pub unlock_order: HashMap<u32, Vec<String>>,
     /// appid -> unlock timings imported from another player's profile
     pub unlock_imported: HashMap<u32, Vec<ImportedTiming>>,
-    /// appid -> playtime booster target, in minutes of idling this session
-    pub booster_targets: HashMap<u32, u32>,
     pub added_at: i64,
 }
 
@@ -258,7 +256,6 @@ impl Default for Account {
             unlock_skip: HashMap::new(),
             unlock_order: HashMap::new(),
             unlock_imported: HashMap::new(),
-            booster_targets: HashMap::new(),
             added_at: 0,
         }
     }

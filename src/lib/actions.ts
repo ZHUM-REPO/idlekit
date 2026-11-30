@@ -18,6 +18,8 @@ interface Action {
 }
 
 const count = (v: unknown) => (Array.isArray(v) ? v.length : 0);
+/** "1 game", "2 games". */
+const n = (k: number, one: string, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
 const ids = (v: unknown) => {
   const list = (Array.isArray(v) ? v : []).map((x) => (typeof x === "object" && x ? (x as { appid?: number }).appid : x));
   return list.length > 8 ? `${list.slice(0, 8).join(", ")}, …` : list.join(", ");
@@ -34,9 +36,9 @@ export const ACTIONS: Record<string, Action> = {
   // The backend says what it read, or why it couldn't.
   steam_events: { label: "Read Steam's upcoming events", detail: (a) => (a.refresh ? "from Valve's page" : "as kept"), quiet: true },
   farm_status: { label: "Read farming status", quiet: true },
-  resolve_game_art: { label: "Look up game pictures", detail: (a) => `${count(a.appids)} game(s)`, quiet: true },
+  resolve_game_art: { label: "Look up game pictures", detail: (a) => n(count(a.appids), "game"), quiet: true },
   // Pictures are counted by the backend: one line per run, not two per picture.
-  pictures_cached: { label: "Check pictures on disk", detail: (a) => `${count(a.items)} picture(s)`, quiet: true },
+  pictures_cached: { label: "Check pictures on disk", detail: (a) => n(count(a.items), "picture"), quiet: true },
   picture_fetch: { label: "Fetch a picture", detail: (a) => String(a.kind), quiet: true },
   // Settings changes are written down by the backend, value by value.
   save_settings: { label: "Save settings", quiet: true },
@@ -61,11 +63,11 @@ export const ACTIONS: Record<string, Action> = {
   get_games: { label: "Load the games list", detail: (a) => `${account(a)}${a.refresh ? ", refreshed from Steam" : ""}` },
   add_manual_game: { label: "Add a game by hand", detail: (a) => `${game(a)} "${String(a.name)}"` },
   remove_manual_game: { label: "Remove a hand-added game", detail: game },
-  set_in_list_many: { label: "Change a games list", detail: (a) => `${count(a.appids)} game(s) ${a.on ? "added to" : "removed from"} ${String(a.list)}` },
+  set_in_list_many: { label: "Change a games list", detail: (a) => `${n(count(a.appids), "game")} ${a.on ? "added to" : "removed from"} ${String(a.list)}` },
   set_in_list: { label: "Change a games list", detail: (a) => `${game(a)} ${a.on ? "added to" : "removed from"} ${String(a.list)}` },
 
-  idle_start: { label: "Start idling", detail: (a) => `${count(a.games)} game(s) (${ids(a.games)})` },
-  idle_stop: { label: "Stop idling", detail: (a) => `${count(a.appids)} game(s) (${ids(a.appids)})` },
+  idle_start: { label: "Start idling", detail: (a) => `${n(count(a.games), "game")} (${ids(a.games)})` },
+  idle_stop: { label: "Stop idling", detail: (a) => `${n(count(a.appids), "game")} (${ids(a.appids)})` },
   idle_stop_all: { label: "Stop idling everything", detail: account },
   auto_idle_start: { label: "Start the auto-idle list", detail: account },
   booster_start: { label: "Start a playtime boost", detail: (a) => `${game(a)} for ${String(a.minutes)} min` },
@@ -84,7 +86,7 @@ export const ACTIONS: Record<string, Action> = {
       return `${game(a)}: unlock ${unlock}, lock ${changes.length - unlock}`;
     },
   },
-  ach_set_stats: { label: "Change stats", detail: (a) => `${game(a)}: ${count(a.stats)} stat(s)` },
+  ach_set_stats: { label: "Change stats", detail: (a) => `${game(a)}: ${n(count(a.stats), "stat")}` },
   ach_reset_all: { label: "Reset a game's stats", detail: (a) => `${game(a)}, achievements too: ${a.achievements ? "yes" : "no"}` },
   ach_set_prefs: { label: "Change unlock order or skips", detail: game },
   ach_import_timings: { label: "Copy unlock timing from a profile", detail: game },
@@ -96,7 +98,7 @@ export const ACTIONS: Record<string, Action> = {
   market_prices: {
     label: "Get market prices",
     detail: (a) =>
-      `${count(a.hashNames)} item(s)${count(a.recheck) ? `, ${count(a.recheck)} checked again` : ""}${count(a.first) ? `, ${count(a.first)} ticked first` : ""}`,
+      `${n(count(a.hashNames), "item")}${count(a.recheck) ? `, ${count(a.recheck)} checked again` : ""}${count(a.first) ? `, ${count(a.first)} ticked first` : ""}`,
   },
   market_sell: {
     label: "List items on the market",
@@ -104,11 +106,11 @@ export const ACTIONS: Record<string, Action> = {
       const items = (Array.isArray(a.items) ? a.items : []) as { assetIds?: unknown[]; buyerCents?: number }[];
       const copies = items.reduce((n, i) => n + count(i.assetIds), 0);
       const total = items.reduce((n, i) => n + (i.buyerCents ?? 0) * count(i.assetIds), 0);
-      return `${items.length} item(s), ${copies} listing(s), buyers pay ${(total / 100).toFixed(2)} in all`;
+      return `${n(items.length, "item")}, ${n(copies, "listing")}, buyers pay ${(total / 100).toFixed(2)} in all`;
     },
   },
   market_listings: { label: "Load market listings", detail: account },
-  market_remove: { label: "Remove market listings", detail: (a) => `${count(a.listingIds)} listing(s)` },
+  market_remove: { label: "Remove market listings", detail: (a) => n(count(a.listingIds), "listing") },
   market_cancel: { label: "Cancel the market task" },
 
   // The CS2 market. A search's words and an item's name are kept; nothing about who trades with whom.
@@ -118,7 +120,7 @@ export const ACTIONS: Record<string, Action> = {
     detail: (a) => {
       const q = (a.query ?? {}) as { text?: string; filters?: Record<string, unknown[]>; start?: number };
       const tags = Object.values(q.filters ?? {}).reduce((n, list) => n + count(list), 0);
-      return `${q.text?.trim() ? `"${q.text.trim()}"` : "everything"}${tags ? `, ${tags} filter tag(s)` : ""}${q.start ? `, from ${q.start} on` : ""}`;
+      return `${q.text?.trim() ? `"${q.text.trim()}"` : "everything"}${tags ? `, ${n(tags, "filter tag")}` : ""}${q.start ? `, from ${q.start} on` : ""}`;
     },
   },
   cs2_suggest: { label: "Suggest names for the search box", quiet: true },
@@ -147,14 +149,14 @@ export const ACTIONS: Record<string, Action> = {
     label: "List CS2 items on the market",
     detail: (a) => {
       const items = (Array.isArray(a.items) ? a.items : []) as { buyerCents?: number }[];
-      return `${items.length} item(s), buyers pay ${(items.reduce((n, i) => n + (i.buyerCents ?? 0), 0) / 100).toFixed(2)} in all`;
+      return `${n(items.length, "item")}, buyers pay ${(items.reduce((n, i) => n + (i.buyerCents ?? 0), 0) / 100).toFixed(2)} in all`;
     },
   },
 
   // Trade offers. The trade link and the other player are never part of a line written here.
   trade_offers: { label: "Load trade offers", detail: account },
   trade_partner_items: { label: "Load the other player's items for an offer" },
-  trade_send: { label: "Send a trade offer", detail: (a) => `${count(a.give)} item(s) given for ${count(a.receive)} item(s)` },
+  trade_send: { label: "Send a trade offer", detail: (a) => `${n(count(a.give), "item")} given for ${n(count(a.receive), "item")}` },
   trade_accept: { label: "Accept a trade offer" },
   trade_withdraw: { label: "Decline or cancel a trade offer", detail: (a) => String(a.how) },
 
@@ -169,7 +171,7 @@ export const ACTIONS: Record<string, Action> = {
 /** Commands that write to the log themselves: logging those would loop. */
 export const UNLOGGED = new Set(["log_event"]);
 
-/** A command in words with its safe details, e.g. "Start idling: 2 game(s) (440, 570)". */
+/** A command in words with its safe details, e.g. "Start idling: 2 games (440, 570)". */
 export function describe(cmd: string, args?: Args): string {
   const action = ACTIONS[cmd] ?? { label: cmd };
   let detail = "";

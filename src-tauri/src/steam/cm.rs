@@ -168,7 +168,7 @@ impl CmSession {
             .await
             .map_err(|_| anyhow!("could not update games: Steam's server didn't take the message within {} s", SEND_TIMEOUT.as_secs()))?
             .map_err(|e| anyhow!("could not update games: {e}"))?;
-        logbus::debug("direct", format!("{}: told Steam {count} game(s) are running", logbus::label(&self.steam_id)));
+        logbus::debug("direct", format!("{}: told Steam {} running", logbus::label(&self.steam_id), if count == 1 { "1 game is".to_string() } else { format!("{count} games are") }));
         Ok(())
     }
 
@@ -346,7 +346,6 @@ impl Default for CmManager {
     }
 }
 
-/// A pause in words: "5 s", "2 min", "1 h".
 /// A Steam online status by name, as Steam's own menus name them.
 fn persona_word(state: u32) -> String {
     match state {
@@ -362,6 +361,7 @@ fn persona_word(state: u32) -> String {
     }
 }
 
+/// A pause in words: "5 s", "2 min", "1 h".
 fn wait_words(secs: u64) -> String {
     match secs {
         0..=89 => format!("{secs} s"),
@@ -394,9 +394,9 @@ impl CmManager {
                 logbus::debug(
                     "steam",
                     format!(
-                        "Using Steam's server list from {} min ago ({} server(s))",
+                        "Using Steam's server list from {} min ago ({})",
                         at.elapsed().as_secs() / 60,
-                        list.ws_servers().len()
+                        crate::words::count(list.ws_servers().len(), "server")
                     ),
                 );
                 return Ok(list.clone());
@@ -409,8 +409,8 @@ impl CmManager {
                 logbus::debug(
                     "steam",
                     format!(
-                        "Asked Steam for its server list: {} server(s) in {} ms",
-                        list.ws_servers().len(),
+                        "Asked Steam for its server list: {} in {} ms",
+                        crate::words::count(list.ws_servers().len(), "server"),
                         asked.elapsed().as_millis()
                     ),
                 );

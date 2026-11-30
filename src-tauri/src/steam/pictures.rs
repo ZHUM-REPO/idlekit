@@ -333,8 +333,8 @@ impl Pictures {
                 let done = std::mem::take(&mut *tally);
                 drop(tally);
                 let mut line = format!(
-                    "Fetched {} picture(s) from Steam, {} KB in all, {AT_ONCE} at a time; they are kept on disk",
-                    done.saved,
+                    "Fetched {} from Steam, {} KB in all, {AT_ONCE} at a time; they are kept on disk",
+                    crate::words::count(done.saved, "picture"),
                     done.bytes.div_ceil(1024)
                 );
                 if done.failed > 0 {

@@ -99,6 +99,15 @@ export function clockTime(ts: number): string {
   return localDate("clock", { hour: "numeric", minute: "2-digit" }, ts);
 }
 
+/** A time of day kept as "18:00", as this PC writes times: "6:00 PM", or "18:00". */
+export function timeText(hhmm: string): string {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+  if (!m) return hhmm;
+  const at = new Date();
+  at.setHours(Number(m[1]), Number(m[2]), 0, 0);
+  return clockTime(at.getTime());
+}
+
 export function dateText(unixSeconds: number): string {
   if (!unixSeconds) return "";
   return localDate("day", { year: "numeric", month: "short", day: "numeric" }, unixSeconds * 1000);

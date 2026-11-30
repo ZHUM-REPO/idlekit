@@ -607,11 +607,7 @@ pub async fn booster_start(
     if minutes == 0 {
         return Err("Set a target of at least 1 minute".into());
     }
-    app.update_config(|c| {
-        if let Some(a) = c.account_mut(&steam_id) {
-            a.booster_targets.insert(appid, minutes);
-        }
-    });
+    // The target lives with the idling game only: a boost ends with IdleKit, as idling does.
     app.idler
         .start(&app, &steam_id, vec![(appid, name)], "booster", Some(minutes))
         .await
@@ -807,6 +803,11 @@ pub async fn ach_open(app: State<'_, App>, steam_id: String, appid: u32) -> CmdR
     .await;
     if result.is_err() {
         app.close_achievements(appid).await;
+    } else if !app.ach_open.locked().contains(&appid) {
+        // Closed while it was opening (another game picked straight away):
+        // the game started for it doesn't stay running in Steam unseen.
+        logbus::debug("achievements", format!("App {appid}: closed while it was opening; stopped again"));
+        app.close_achievements(appid).await;
     }
     result.map_err(anyhow_err)
 }
@@ -833,7 +834,7 @@ pub async fn ach_apply(app: State<'_, App>, steam_id: String, appid: u32, change
         .request("set_achievements", json!({ "changes": changes }), Duration::from_secs(40))
         .await
         .map_err(anyhow_err)?;
-    logbus::info("achievements", format!("Applied {n} achievement change(s) for app {appid}"));
+    logbus::info("achievements", format!("Applied {} for app {appid}", crate::words::count(n, "achievement change")));
     Ok(v)
 }
 
@@ -938,7 +939,7 @@ pub async fn ach_import_timings(
             a.unlock_imported.insert(appid, timings);
         }
     });
-    logbus::info("unlocker", format!("Imported {n} unlock time(s) for app {appid}"));
+    logbus::info("unlocker", format!("Imported {} for app {appid}", crate::words::count(n, "unlock time")));
     app.emit_accounts();
     Ok(n)
 }
@@ -975,7 +976,7 @@ pub async fn market_inventory(app: State<'_, App>, steam_id: String) -> CmdResul
     app.remember_classes(&items);
     logbus::debug(
         "market",
-        format!("Inventory of {}: {} item(s) in {} ms", logbus::label(&steam_id), items.len(), started.elapsed().as_millis()),
+        format!("Inventory of {}: {} in {} ms", logbus::label(&steam_id), crate::words::count(items.len(), "item"), started.elapsed().as_millis()),
     );
     Ok(items)
 }
@@ -1236,7 +1237,7 @@ impl Searching<'_> {
                         Some(starts) => self.further.extend(starts.into_iter().map(|from| format!("{search}:{from}"))),
                         None => {
                             self.why_no_good =
-                                format!("a search for the {} of {} game(s) came back with {} items", what.kind.words(), what.games.len(), page.total);
+                                format!("a search for the {} of {} came back with {}", what.kind.words(), crate::words::count(what.games.len(), "game"), crate::words::count(page.total, "item"));
                             self.no_good.store(true, Ordering::SeqCst);
                             return;
                         }
@@ -1263,11 +1264,11 @@ impl Searching<'_> {
                 logbus::debug(
                     "market",
                     format!(
-                        "Market search, {} of {} game(s), from {start}: {} of its {} item(s), {} of them asked for",
+                        "Market search, {} of {}, from {start}: {} of its {}, {} of them asked for",
                         what.kind.words(),
-                        what.games.len(),
+                        crate::words::count(what.games.len(), "game"),
                         page.results,
-                        page.total,
+                        crate::words::count(page.total, "item"),
                         new.len()
                     ),
                 );
@@ -1651,10 +1652,10 @@ pub async fn market_prices(
         logbus::debug(
             "market",
             format!(
-                "Quick prices: asking Steam's market search about {} item(s) of {} game(s), in about {} request(s)",
-                plan.covered,
-                plan.games(),
-                plan.requests()
+                "Quick prices: asking Steam's market search about {} of {}, in about {}",
+                crate::words::count(plan.covered, "item"),
+                crate::words::count(plan.games(), "game"),
+                crate::words::count(plan.requests(), "request")
             ),
         );
         let ask_search = |job: String| {
@@ -1737,9 +1738,9 @@ pub async fn market_prices(
                 logbus::info(
                     "market",
                     format!(
-                        "{kept} at the market's search, after {} of {} item(s) were priced by it: the rest are checked one item at a time",
+                        "{kept} at the market's search, after it priced {} of {}: the rest are checked one item at a time",
                         priced.len(),
-                        wanted.len()
+                        crate::words::count(wanted.len(), "item")
                     ),
                 );
             } else if end == pricing::RunEnd::Done {
@@ -1747,9 +1748,10 @@ pub async fn market_prices(
                 logbus::info(
                     "market",
                     format!(
-                        "Quick prices: {} of {} item(s) priced from {requests} request(s) to Steam's market search in {}{}; buy orders are read next, one item at a time",
+                        "Quick prices: {} of {} priced from {} to Steam's market search in {}{}; buy orders are read next, one item at a time",
                         priced.len(),
-                        wanted.len(),
+                        crate::words::count(wanted.len(), "item"),
+                        crate::words::count(requests, "request"),
                         took_words(started.elapsed().as_secs_f64()),
                         if rest > 0 { format!("; {rest} not in its answers, priced one by one") } else { String::new() }
                     ),
@@ -1780,8 +1782,8 @@ pub async fn market_prices(
         logbus::debug(
             "market",
             format!(
-                "Reading the order books of {} item(s), one every {:.1} s ({} ticked ones first, {without_price} without a price yet)",
-                names.len(),
+                "Reading the order books of {}, one every {:.1} s ({} ticked ones first, {without_price} without a price yet)",
+                crate::words::count(names.len(), "item"),
                 reading.every.as_secs_f64(),
                 names.iter().filter(|name| ticked.contains(name.as_str())).count()
             ),
@@ -1801,8 +1803,8 @@ pub async fn market_prices(
         logbus::info(
             "market",
             format!(
-                "No market on Steam for {} item(s): {}{}",
-                not_on_market.len(),
+                "No market on Steam for {}: {}{}",
+                crate::words::count(not_on_market.len(), "item"),
                 shown.join(", "),
                 if more > 0 { format!(" and {more} more") } else { String::new() }
             ),
@@ -1815,16 +1817,16 @@ pub async fn market_prices(
             let pauses = if paused_for.is_zero() { String::new() } else { format!(", {} s of it in pauses", paused_for.as_secs()) };
             let each = if done > 0 { format!(", {:.1} s per item", took_secs / done as f64) } else { String::new() };
             let missed = [
-                (without_price > 0).then(|| format!("{without_price} item(s) got no price")),
-                (unread > 0).then(|| format!("the buy orders of {unread} item(s) couldn't be read")),
+                (without_price > 0).then(|| format!("{} got no price", crate::words::count(without_price, "item"))),
+                (unread > 0).then(|| format!("the buy orders of {} couldn't be read", crate::words::count(unread, "item"))),
             ];
             let missed: Vec<String> = missed.into_iter().flatten().collect();
             let missed = if missed.is_empty() { String::new() } else { format!("; {}", missed.join(", ")) };
             // With the prices from the search, or from before, the order books were for the buy orders.
             let what = if searched.is_some() || to_price.is_empty() {
-                format!("Read the buy orders of {total} item(s)")
+                format!("Read the buy orders of {}", crate::words::count(total, "item"))
             } else {
-                format!("Checked {total} price(s)")
+                format!("Checked {}", crate::words::count(total, "price"))
             };
             logbus::info("market", format!("{what} in {took}{each}{pauses}{missed}"));
         }
@@ -1839,7 +1841,7 @@ pub async fn market_prices(
         pricing::RunEnd::Stopped => {
             let so_far = match searched {
                 Some((priced, wanted)) => {
-                    format!("{priced} of {wanted} item(s) priced by the market's search, {done} of {total} order book(s) read")
+                    format!("{priced} of {} priced by the market's search, {done} of {} read", crate::words::count(wanted, "item"), crate::words::count(total, "order book"))
                 }
                 None => format!("{done} of {total} checked"),
             };
@@ -1857,9 +1859,9 @@ pub async fn market_prices(
                 pricing::Cause::Trouble => "Steam kept having trouble answering",
             };
             let missing = if only_offers {
-                format!("the buy orders of {left} item(s) weren't read")
+                format!("the buy orders of {} weren't read", crate::words::count(left, "item"))
             } else {
-                format!("{left} price(s) weren't checked")
+                format!("{} {} checked", crate::words::count(left, "price"), if left == 1 { "wasn't" } else { "weren't" })
             };
             let why = format!("{kept}, so {missing} after {took}. Try Refresh prices in a few minutes");
             logbus::warn("market", &why);
@@ -1937,7 +1939,8 @@ pub async fn market_sell(app: State<'_, App>, steam_id: String, items: Vec<SellR
     logbus::info(
         "market",
         format!(
-            "Listed {ok} of {total} item(s) in {} s{}{}",
+            "Listed {ok} of {} in {} s{}{}",
+            crate::words::count(total, "item"),
             started.elapsed().as_secs(),
             if pending_confirmations > 0 { format!("; {pending_confirmations} need confirming in the Steam mobile app") } else { String::new() },
             if unsure > 0 { format!("; {unsure} got no answer and may be listed all the same") } else { String::new() }
@@ -1992,7 +1995,7 @@ pub async fn market_remove(app: State<'_, App>, steam_id: String, listing_ids: V
         }
     }
     progress("remove", total, total, "Done");
-    logbus::info("market", format!("Removed {removed} of {total} listing(s) in {} s", started.elapsed().as_secs()));
+    logbus::info("market", format!("Removed {removed} of {} in {} s", crate::words::count(total, "listing"), started.elapsed().as_secs()));
     Ok(removed)
 }
 

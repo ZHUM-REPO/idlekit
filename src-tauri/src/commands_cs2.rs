@@ -63,7 +63,7 @@ pub async fn cs2_facets(app: State<'_, App>, steam_id: String) -> CmdResult<Vec<
     let facets = app.with_web(&steam_id, |ws| async move { cs2::facets(&ws).await }).await.map_err(told)?;
     logbus::debug(
         "cs2",
-        format!("Read the market's filters for CS2: {} with {} tag(s) in {} ms", facets.len(), facets.iter().map(|f| f.tags.len()).sum::<usize>(), started.elapsed().as_millis()),
+        format!("Read the market's filters for CS2: {} with {} in {} ms", facets.len(), crate::words::count(facets.iter().map(|f| f.tags.len()).sum::<usize>(), "tag"), started.elapsed().as_millis()),
     );
     Ok(facets)
 }
@@ -96,7 +96,7 @@ fn search_words(q: &Query) -> String {
         parts.push(format!("\"{}\"{}", q.text.trim(), if q.descriptions { " in descriptions too" } else { "" }));
     }
     if picked > 0 {
-        parts.push(format!("{picked} filter tag(s)"));
+        parts.push(crate::words::count(picked, "filter tag"));
     }
     if q.price_min.is_some_and(|p| p > 0) || q.price_max.is_some_and(|p| p > 0) {
         parts.push("a price range".into());
@@ -123,9 +123,9 @@ pub async fn cs2_search(app: State<'_, App>, steam_id: String, query: Query) -> 
     logbus::debug(
         "cs2",
         format!(
-            "CS2 search ({}): {} item(s) in all, {} from {} on, in {} ms{}{}",
+            "CS2 search ({}): {} in all, {} from {} on, in {} ms{}{}",
             search_words(&query),
-            hits.total,
+            crate::words::count(hits.total, "item"),
             hits.results.len(),
             hits.start,
             started.elapsed().as_millis(),
@@ -169,7 +169,7 @@ pub async fn cs2_item(app: State<'_, App>, steam_id: String, id: String, filters
         })?;
     logbus::debug(
         "cs2",
-        format!("Listings of {asked}: {} of {} from {} on, {} kind tag(s), in {} ms", page.listings.len(), page.total, page.start, page.facets.len(), started.elapsed().as_millis()),
+        format!("Listings of {asked}: {} of {} from {} on, {}, in {} ms", page.listings.len(), page.total, page.start, crate::words::count(page.facets.len(), "kind tag"), started.elapsed().as_millis()),
     );
     Ok(page)
 }
@@ -210,7 +210,7 @@ pub async fn cs2_book(app: State<'_, App>, steam_id: String, hash_name: String) 
 pub async fn cs2_history(app: State<'_, App>, steam_id: String, hash_name: String) -> CmdResult<Option<History>> {
     let name = hash_name.clone();
     let history = app.with_web(&steam_id, |ws| { let name = name.clone(); async move { cs2::history(&ws, &name).await } }).await.map_err(told)?;
-    logbus::debug("cs2", format!("Price history of {hash_name}: {} point(s)", history.as_ref().map_or(0, |h| h.points.len())));
+    logbus::debug("cs2", format!("Price history of {hash_name}: {}", crate::words::count(history.as_ref().map_or(0, |h| h.points.len()), "point")));
     Ok(history)
 }
 
@@ -240,12 +240,15 @@ pub async fn cs2_buyer(app: State<'_, App>, steam_id: String) -> CmdResult<Buyer
     let wallet = wallet_for_prices(&app, &ws, &steam_id).await;
     // Steam's standard fees in the currency the wallet is in, whatever the market page said.
     let wallet = if wallet.currency == buyer.currency { wallet } else { Wallet { currency: buyer.currency, ..wallet } };
+    // What is in the wallet is the account's own business: the log says what
+    // it is kept in, and whether Steam said how much, never the amount.
     logbus::debug(
         "cs2",
         format!(
-            "Wallet of {}: {}{}{}",
+            "Wallet of {}: in {}{}{}{}",
             logbus::label(&steam_id),
-            buyer.balance.map_or_else(|| format!("in {}", currency_code(buyer.currency)), |b| amount(b, buyer.currency)),
+            currency_code(buyer.currency),
+            if buyer.balance.is_some() { ", balance read" } else { ", no balance given" },
             match buyer.confirmation {
                 2 => ", purchases confirmed in the mobile app",
                 1 => ", purchases confirmed by e-mail",
@@ -257,24 +260,43 @@ pub async fn cs2_buyer(app: State<'_, App>, steam_id: String) -> CmdResult<Buyer
     Ok(BuyerView { buyer, wallet })
 }
 
+/// What stands in the way of a purchase: as the window says it, and as the
+/// log writes it, which never holds what is in the wallet.
+#[derive(Debug, PartialEq)]
+pub struct Objection {
+    pub said: String,
+    pub logged: String,
+}
+
+impl Objection {
+    fn same(text: String) -> Self {
+        Objection { logged: text.clone(), said: text }
+    }
+}
+
 /// What stands in the way of a purchase before Steam is asked: a price in
 /// another currency than the wallet's, a wallet too small, or an address
 /// Steam wants and doesn't have.
-pub fn purchase_objection(buyer: &Buyer, currency: u32, total: u64) -> Option<String> {
+pub fn purchase_objection(buyer: &Buyer, currency: u32, total: u64) -> Option<Objection> {
     if currency != buyer.currency {
-        return Some(format!(
+        return Some(Objection::same(format!(
             "This price is in {} and the wallet is in {}. Open the item again so Steam shows it in the wallet's currency",
             currency_code(currency),
             currency_code(buyer.currency)
-        ));
+        )));
     }
     if let Some(balance) = buyer.balance {
         if total > balance {
-            return Some(format!("The wallet has {} and this costs {}", amount(balance, currency), amount(total, currency)));
+            return Some(Objection {
+                said: format!("The wallet has {} and this costs {}", amount(balance, currency), amount(total, currency)),
+                logged: format!("The wallet has less than this costs ({})", amount(total, currency)),
+            });
         }
     }
     if buyer.needs_billing && !buyer.has_billing {
-        return Some("Steam asks for a billing address with purchases from your country and has none saved. Buy once on Steam's own market page, which saves it".into());
+        return Some(Objection::same(
+            "Steam asks for a billing address with purchases from your country and has none saved. Buy once on Steam's own market page, which saves it".into(),
+        ));
     }
     None
 }
@@ -297,8 +319,8 @@ pub async fn cs2_buy_listing(app: State<'_, App>, steam_id: String, listing: ToB
     let buyer = cs2::buyer(&ws).await.map_err(|e| fail(e, "the wallet couldn't be read"))?;
     let total = listing.price as u64 + listing.fee as u64 + buyer.tax_on(listing.fee) as u64;
     if let Some(objection) = purchase_objection(&buyer, listing.currency, total) {
-        logbus::warn("cs2", format!("Buying {what}: not sent to Steam. {objection}"));
-        return Err(objection);
+        logbus::warn("cs2", format!("Buying {what}: not sent to Steam. {}", objection.logged));
+        return Err(objection.said);
     }
     let price = format!(
         "{} ({} to the seller, {} in fees)",
@@ -330,7 +352,7 @@ pub async fn cs2_buy_listing(app: State<'_, App>, steam_id: String, listing: ToB
     } else if bought.ok {
         logbus::info(
             "cs2",
-            format!("Bought {what} for {price}{}", bought.balance.map(|b| format!("; the wallet now has {}", amount(b, buyer.currency))).unwrap_or_default()),
+            format!("Bought {what} for {price}"),
         );
     } else if bought.needs_confirmation {
         // The window asks again in a few seconds: under way until then.
@@ -381,12 +403,19 @@ pub async fn cs2_buy_order(
     let allowed = buyer.balance.map(|b| b.saturating_mul(10));
     if let Some(objection) = purchase_objection(&Buyer { balance: allowed, ..buyer.clone() }, buyer.currency, total) {
         let objection = if allowed.is_some_and(|a| total > a) {
-            format!("Steam lets buy orders add up to ten times the wallet ({}); this one is for {}", amount(allowed.unwrap_or(0), buyer.currency), amount(total, buyer.currency))
+            Objection {
+                said: format!(
+                    "Steam lets buy orders add up to ten times the wallet ({}); this one is for {}",
+                    amount(allowed.unwrap_or(0), buyer.currency),
+                    amount(total, buyer.currency)
+                ),
+                logged: format!("Steam lets buy orders add up to ten times the wallet, and this one is for more ({})", amount(total, buyer.currency)),
+            }
         } else {
             objection
         };
-        logbus::warn("cs2", format!("Buy order for {what}: not sent to Steam. {objection}"));
-        return Err(objection);
+        logbus::warn("cs2", format!("Buy order for {what}: not sent to Steam. {}", objection.logged));
+        return Err(objection.said);
     }
     let price = format!("{} each, {} in all", amount(price_each as u64, buyer.currency), amount(total, buyer.currency));
     match &confirmation {
@@ -460,7 +489,7 @@ pub async fn cs2_mine(app: State<'_, App>, steam_id: String) -> CmdResult<Mine> 
     let mine = app.with_web(&steam_id, |ws| async move { cs2::mine(&ws).await }).await.map_err(told)?;
     logbus::debug(
         "cs2",
-        format!("CS2 listings and buy orders of {}: {} listing(s), {} order(s) in {} ms", logbus::label(&steam_id), mine.listings.len(), mine.orders.len(), started.elapsed().as_millis()),
+        format!("CS2 listings and buy orders of {}: {}, {} in {} ms", logbus::label(&steam_id), crate::words::count(mine.listings.len(), "listing"), crate::words::count(mine.orders.len(), "order"), started.elapsed().as_millis()),
     );
     Ok(mine)
 }
@@ -474,9 +503,9 @@ pub async fn cs2_inventory(app: State<'_, App>, steam_id: String) -> CmdResult<V
     logbus::debug(
         "cs2",
         format!(
-            "CS2 inventory of {}: {} item(s), {} to sell, {} trade protected, in {} ms",
+            "CS2 inventory of {}: {}, {} to sell, {} trade protected, in {} ms",
             logbus::label(&steam_id),
-            items.len(),
+            crate::words::count(items.len(), "item"),
             items.iter().filter(|i| i.marketable).count(),
             items.iter().filter(|i| i.protected).count(),
             started.elapsed().as_millis()
@@ -554,8 +583,9 @@ pub async fn cs2_sell(app: State<'_, App>, steam_id: String, items: Vec<Cs2Sell>
     logbus::info(
         "cs2",
         format!(
-            "Listed {} of {total} CS2 item(s) in {} s{}{}",
+            "Listed {} of {} in {} s{}{}",
             out.iter().filter(|o| o.ok).count(),
+            crate::words::count(total, "CS2 item"),
             started.elapsed().as_secs(),
             if to_confirm > 0 { format!("; {to_confirm} to confirm in the Steam mobile app") } else { String::new() },
             if unsure > 0 { format!("; {unsure} got no answer and may be listed all the same") } else { String::new() }
@@ -634,7 +664,7 @@ pub async fn trade_send(
         return Err("An offer needs at least one item".into());
     }
     let partner = link.steam_id();
-    let what = format!("to {}: {} item(s) for {} item(s)", player(&partner), give.len(), receive.len());
+    let what = format!("to {}: {} for {}", player(&partner), crate::words::count(give.len(), "item"), crate::words::count(receive.len(), "item"));
     let _job = app.market_job();
     let ws = app.web_session(&steam_id).await.map_err(anyhow_err)?;
     logbus::info("trade", format!("Sending a trade offer {what}"));
@@ -731,11 +761,14 @@ mod tests {
         assert_eq!(purchase_objection(&buyer(Some(10_000)), 31, 8607), None);
         assert_eq!(purchase_objection(&buyer(None), 31, 8607), None, "a wallet Steam gave no balance for is left to Steam");
         let other = purchase_objection(&buyer(Some(10_000)), 1, 8607).unwrap();
-        assert!(other.starts_with("This price is in USD and the wallet is in SAR"), "{other}");
-        assert_eq!(purchase_objection(&buyer(Some(8606)), 31, 8607).unwrap(), "The wallet has SAR 86.06 and this costs SAR 86.07");
+        assert!(other.said.starts_with("This price is in USD and the wallet is in SAR"), "{other:?}");
+        // The window says what is in the wallet; the log doesn't.
+        let short = purchase_objection(&buyer(Some(8606)), 31, 8607).unwrap();
+        assert_eq!(short.said, "The wallet has SAR 86.06 and this costs SAR 86.07");
+        assert_eq!(short.logged, "The wallet has less than this costs (SAR 86.07)");
         let mut no_address = buyer(Some(10_000));
         no_address.needs_billing = true;
-        assert!(purchase_objection(&no_address, 31, 100).unwrap().contains("billing address"));
+        assert!(purchase_objection(&no_address, 31, 100).unwrap().said.contains("billing address"));
         no_address.has_billing = true;
         assert_eq!(purchase_objection(&no_address, 31, 100), None);
     }
@@ -763,7 +796,7 @@ mod tests {
         let mut q = Query { text: "redline".into(), sort: 3, direction: 1, ..Default::default() };
         q.filters.insert("Type".into(), vec!["CSGO_Type_Rifle".into()]);
         q.filters.insert("Exterior".into(), vec!["WearCategory2".into(), "WearCategory1".into()]);
-        assert_eq!(search_words(&q), "\"redline\", 3 filter tag(s), cheapest first");
+        assert_eq!(search_words(&q), "\"redline\", 3 filter tags, cheapest first");
         assert_eq!(search_words(&Query::default()), "trending first");
     }
 }

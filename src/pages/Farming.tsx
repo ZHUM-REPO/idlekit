@@ -4,10 +4,11 @@ import { GameIcon } from "../components/GameArt";
 import { Odometer } from "../components/Odometer";
 import { Button, Callout, Empty, PageHeader, Pill, Section, Switch, cx, type Tone } from "../components/ui";
 import { api } from "../lib/api";
-import { hoursFromFloat, until } from "../lib/format";
+import { hoursFromFloat, plural, until } from "../lib/format";
 import { HiddenNotice } from "../components/HiddenNotice";
 import { useAppIds, useHiding } from "../lib/hidden";
 import { useNow } from "../lib/hooks";
+import { useKept } from "../lib/kept";
 import { EMPTY, useActiveAccount, useApp, useEnsureGames } from "../lib/store";
 import type { Account, FarmGame } from "../lib/types";
 
@@ -32,7 +33,10 @@ function Farming({ account }: { account: Account }) {
   const run = useApp((s) => s.run);
   const go = useApp((s) => s.go);
   const now = useNow(1000, !!status?.running);
-  const [preview, setPreview] = useState<FarmGame[] | null>(null);
+  // What the last badge check found, kept until IdleKit closes: still there
+  // after a look at another page. A run started since then says more.
+  const [found, setFound] = useKept<{ at: number; games: FarmGame[] } | null>(`farming.found.${account.steamId}`, null);
+  const preview = found && !(status && status.startedAt > found.at) ? found.games : null;
   const [busy, setBusy] = useState<string | null>(null);
   useEnsureGames(account.steamId);
   const running = !!status?.running;
@@ -51,12 +55,11 @@ function Farming({ account }: { account: Account }) {
 
   const toggleBlacklist = (appid: number, on: boolean) =>
     void api.setInList(account.steamId, "farmBlacklist", appid, on).then(() => {
-      setPreview((p) =>
-        p?.map((g) =>
-          g.appid === appid
-            ? { ...g, status: on ? "skipped" : "queued", note: on ? "Blacklisted" : "" }
-            : g,
-        ) ?? null,
+      setFound((f) =>
+        f && {
+          ...f,
+          games: f.games.map((g) => (g.appid === appid ? { ...g, status: on ? "skipped" : "queued", note: on ? "Blacklisted" : "" } : g)),
+        },
       );
     });
 
@@ -88,7 +91,7 @@ function Farming({ account }: { account: Account }) {
                 onClick={async () => {
                   setBusy("scan");
                   const r = await run(null, () => api.farmScan(account.steamId));
-                  if (r) setPreview(r);
+                  if (r) setFound({ at: Date.now(), games: r });
                   setBusy(null);
                 }}
               >
@@ -137,7 +140,7 @@ function Farming({ account }: { account: Account }) {
                 text={String(dropsLeft)}
                 live={running}
                 className={cx("text-[44px] font-semibold", running ? "text-ink" : "text-muted")}
-                label={`${dropsLeft} card drops left`}
+                label={`${plural(dropsLeft, "card drop")} left`}
               />
               <div className="mt-2 text-[13px] text-muted">card drops left</div>
             </div>
@@ -145,7 +148,7 @@ function Farming({ account }: { account: Account }) {
               <Odometer
                 text={String(status?.cardsFarmed ?? 0)}
                 className="text-[26px] font-semibold text-ok"
-                label={`${status?.cardsFarmed ?? 0} cards dropped this run`}
+                label={`${plural(status?.cardsFarmed ?? 0, "card")} dropped this run`}
               />
               <div className="mt-2 text-[13px] text-muted">dropped this run</div>
             </div>

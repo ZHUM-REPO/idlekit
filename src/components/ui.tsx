@@ -1,5 +1,5 @@
 import { Loader, X } from "lucide-react";
-import { useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 
 export function cx(...parts: (string | false | null | undefined)[]) {
   return parts.filter(Boolean).join(" ");
@@ -162,27 +162,49 @@ export function NumberInput({
   className?: string;
   suffix?: string;
 }) {
+  // What is in the box while it is being typed in, as typed: a box that is
+  // cleared, or holds "0" on the way to "0.5", is never rewritten under the
+  // fingers. A number within the limits counts at once; the limits are put on
+  // what is left in the box when it loses the focus.
+  const [typing, setTyping] = useState<string | null>(null);
+  // A box that steps in whole numbers holds a whole number: the app keeps such a setting as one, and a
+  // decimal sent for it is refused along with every other setting in the same save.
+  const whole = Number.isInteger(step ?? 1);
+  const fits = (v: number) => (min === undefined || v >= min) && (max === undefined || v <= max);
   return (
     <span className="inline-flex items-center gap-2">
       <input
         type="number"
-        value={Number.isFinite(value) ? value : 0}
+        value={typing ?? (Number.isFinite(value) ? value : 0)}
         min={min}
         max={max}
         step={step}
         onChange={(e) => {
-          const v = Number(e.target.value);
-          if (Number.isNaN(v)) return;
-          // A box that steps in whole numbers holds a whole number: the app keeps such a setting as one, and a
-          // decimal sent for it is refused along with every other setting in the same save. Never above the most allowed.
-          const whole = Number.isInteger(step ?? 1) ? Math.round(v) : v;
-          onChange(max === undefined ? whole : Math.min(max, whole));
+          const text = e.target.value;
+          setTyping(text);
+          const v = Number(text);
+          if (text.trim() === "" || !Number.isFinite(v)) return;
+          const n = whole ? Math.round(v) : v;
+          if (fits(n) && n !== value) onChange(n);
+        }}
+        onBlur={() => {
+          if (typing === null) return;
+          setTyping(null);
+          const v = Number(typing);
+          if (typing.trim() === "" || !Number.isFinite(v)) return;
+          const n = clampTo(whole ? Math.round(v) : v, min, max);
+          if (n !== value) onChange(n);
         }}
         className={cx(inputClass, "num w-20 text-right", className)}
       />
       {suffix && <span className="text-[12px] text-faint">{suffix}</span>}
     </span>
   );
+}
+
+/** A number put within limits, where there are any. */
+export function clampTo(v: number, min?: number, max?: number): number {
+  return Math.min(max ?? Infinity, Math.max(min ?? -Infinity, v));
 }
 
 export function Select<T extends string>({
@@ -278,16 +300,29 @@ export function Modal({
   width?: number;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const body = useRef<HTMLDivElement>(null);
   // Closed by a click on the backdrop: pressed and let go there, in one
   // place. A drag that starts on the backdrop neither closes the dialog nor
   // selects the text behind it.
   const pressedAt = useRef<{ x: number; y: number } | null>(null);
+  // Escape closes it, with whatever closing means at that moment.
+  const close = useRef(onClose);
+  close.current = onClose;
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && close.current();
     window.addEventListener("keydown", onKey);
-    ref.current?.querySelector<HTMLElement>("input,button,select")?.focus();
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, []);
+  // Once, as it opens: the keys go to its first box to fill in, else to its
+  // first button; never to the close button in its corner. A box that asked
+  // for the focus itself keeps it.
+  useEffect(() => {
+    if (ref.current?.contains(document.activeElement)) return;
+    const first =
+      body.current?.querySelector<HTMLElement>(`${FIELDS.map((f) => `${f}:not([disabled])`).join(",")}`) ??
+      body.current?.querySelector<HTMLElement>("button:not([disabled])");
+    first?.focus();
+  }, []);
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6"
@@ -315,11 +350,27 @@ export function Modal({
             <X size={16} />
           </IconButton>
         </div>
-        <div className="px-5 py-4">{children}</div>
+        <div ref={body} className="px-5 py-4">
+          {children}
+        </div>
       </div>
     </div>
   );
 }
+
+/** What counts as a box to fill in, for where a dialog's keys go first: not a tick box. */
+const FIELDS = [
+  "input:not([type])",
+  "input[type=text]",
+  "input[type=number]",
+  "input[type=password]",
+  "input[type=search]",
+  "input[type=email]",
+  "input[type=url]",
+  "input[type=time]",
+  "select",
+  "textarea",
+];
 
 export function Empty({ title, body, action }: { title: string; body?: ReactNode; action?: ReactNode }) {
   return (

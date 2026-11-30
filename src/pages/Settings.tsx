@@ -137,9 +137,16 @@ export function SettingsPage() {
         <Group title="Appearance">
           <div className="flex items-start justify-between gap-6 py-2.5">
             <div className="pt-1.5 text-[13px] text-ink">Theme</div>
-            <div className="flex flex-col items-end gap-2">
+            {/* Six dark themes on a line where there is room for them, else three and three: never five and one. */}
+            <div className="@container flex min-w-0 flex-1 flex-col items-end gap-2">
               {[DARK_THEMES, LIGHT_THEMES].map((themes, row) => (
-                <div key={row} className="flex flex-wrap justify-end gap-2">
+                <div
+                  key={row}
+                  className={cx(
+                    "grid justify-end gap-2",
+                    row === 0 ? "grid-cols-[repeat(3,max-content)] @min-[660px]:grid-cols-[repeat(6,max-content)]" : "grid-cols-[repeat(4,max-content)]",
+                  )}
+                >
                   {themes.map((t) => (
                     <ThemeButton key={t.id} theme={t} on={s.theme === t.id} pick={() => void save({ theme: t.id })} />
                   ))}

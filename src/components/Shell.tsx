@@ -5,7 +5,8 @@ import { countdown, dayRange, isOn, nextEvent, useEvents, useEventsKeptFresh } f
 import { useNow } from "../lib/hooks";
 import { pictureBroken, usePicture } from "../lib/pictures";
 import { dragRegion, WindowControls } from "./WindowBar";
-import { until } from "../lib/format";
+import { plural, until } from "../lib/format";
+import { keep } from "../lib/kept";
 import { useActiveAccount, useApp, type Page } from "../lib/store";
 import type { Account } from "../lib/types";
 import { cx } from "./ui";
@@ -190,8 +191,13 @@ function AccountSwitcher() {
   useEffect(() => {
     if (!open) return;
     const close = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
+    const key = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
     window.addEventListener("mousedown", close);
-    return () => window.removeEventListener("mousedown", close);
+    window.addEventListener("keydown", key);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("keydown", key);
+    };
   }, [open]);
 
   if (!active) {
@@ -202,19 +208,20 @@ function AccountSwitcher() {
     );
   }
 
+  // Written as it reads after the mode and a comma: "Steam client, signed in to Steam".
   const status =
     active.mode === "direct"
       ? ({
-          online: "Connected",
-          blocked: "Paused, playing elsewhere",
-          connecting: "Connecting…",
-          reconnecting: "Reconnecting…",
-          error: "Connection problem",
-          offline: "Not connected",
-        }[cm?.status ?? "offline"] ?? "Not connected")
+          online: "connected",
+          blocked: "paused, playing elsewhere",
+          connecting: "connecting…",
+          reconnecting: "reconnecting…",
+          error: "connection problem",
+          offline: "not connected",
+        }[cm?.status ?? "offline"] ?? "not connected")
       : active.localActive
-        ? "Signed in to Steam"
-        : "Steam client not signed in";
+        ? "signed in to Steam"
+        : "not signed in";
 
   return (
     <div className="relative" ref={ref}>
@@ -227,7 +234,7 @@ function AccountSwitcher() {
         <span className="flex flex-col items-start leading-tight">
           <span className="text-[13px] font-medium">{active.personaName || active.accountName}</span>
           <span className="text-[12px] text-faint">
-            {modeLabel(active)}, {status.toLowerCase()}
+            {modeLabel(active)}, {status}
           </span>
         </span>
         <ChevronDown size={15} className="text-faint" />
@@ -250,7 +257,7 @@ function AccountSwitcher() {
               <span className="flex min-w-0 flex-col leading-tight">
                 <span className="truncate text-[13px]">{a.personaName || a.accountName}</span>
                 <span className="text-[12px] text-faint">
-                  {a.accountName}, {modeLabel(a).toLowerCase()}
+                  {a.accountName}, {a.mode === "direct" ? "direct connection" : "Steam client"}
                 </span>
               </span>
             </button>
@@ -326,7 +333,7 @@ export function TopBar() {
               farm?.running
                 ? farm.phase === "scanning"
                   ? "Scanning badges"
-                  : `${farm.totalDrops} drops left`
+                  : `${plural(farm.totalDrops, "drop")} left`
                 : farm?.phase === "done"
                   ? "Finished"
                   : "Not running"
@@ -337,7 +344,11 @@ export function TopBar() {
             on={!!unlock?.running}
             label="Unlocker"
             value={unlock?.running ? (nextUnlock ? `Next in ${until(nextUnlock.nextAt, now)}` : "Working") : "Not running"}
-            onClick={() => go("achievements")}
+            // The Achievements page on its Unlocker tab, whichever tab was open last.
+            onClick={() => {
+              keep("achievements.tab", "unlocker");
+              go("achievements");
+            }}
           />
         </div>
       )}

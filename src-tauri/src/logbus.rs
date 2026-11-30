@@ -783,12 +783,12 @@ mod tests {
             "",
             " ",
             "The window is ready",
-            "Start idling: 2 game(s) (440, 570): done in 31 ms",
+            "Start idling: 2 games (440, 570): done in 31 ms",
             "GET steamcommunity.com/inventory/76561198012345678/753/6?l=english&count=2000 → 200, 41.2 KB in 412 ms",
             "account …1234: new web session ready in 512 ms (good for 23 h more)",
             "Buying AK-47 | Redline (Field-Tested) (listing …9120): No answer came from Steam: the connection was lost",
             "farming.checkMinutes: 10 → 15",
-            "Quick prices: 174 item(s) priced from 5 request(s) to Steam's market search",
+            "Quick prices: 174 of 177 items priced from 5 requests to Steam's market search",
             "steamLoginSecure=76561198012345678%7C%7CeyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJyOjBDRUZfMjM0NTY3ODlfQUJDREUifQ.c2lnbmF0dXJlX3NpZ25hdHVyZV9zaWduYXR1cmU; sessionid=0123456789abcdef01234567",
             "POST https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/?access_token=abcdef0123456789&steamid=76561198012345678 failed",
             "{\"password\":\"hunter2!\",\"refresh_token\":\"eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiI3NjU2MTE5ODAxMjM0NTY3OCJ9.c2ln\"}",
@@ -835,7 +835,7 @@ mod tests {
         }
         assert!(compared > 30_000, "{compared}");
         // A line with nothing to hide is handed back as it was given, not as a copy of it.
-        assert!(matches!(redact_all("Start idling: 2 game(s) (440, 570): done in 31 ms", &hidden, &users), Cow::Borrowed(_)));
+        assert!(matches!(redact_all("Start idling: 2 games (440, 570): done in 31 ms", &hidden, &users), Cow::Borrowed(_)));
         assert!(matches!(redact_all("max signed in", &hidden, &users), Cow::Owned(_)));
         // And a line in log.txt reads as before, of one line or of several.
         let line = |message: &str| LogLine { seq: 1, ts: 1_795_896_664_123, level: "warn", scope: "market".into(), message: message.into() };
@@ -951,9 +951,9 @@ mod tests {
             "web view 157.0.4341.46 on version 10.0.19045.1, driver version 1.2.3.4, build 31.0.15.3623",
             "serde::de::Error at std::fs::read; done at 12:30:45",
             "IdleKit 0.2.2 started",
-            "1 game(s) idling (auto)",
+            "1 game idling (auto)",
             "Could not start Team Fortress 2 (440): Steam isn't running",
-            "Start idling: 3 game(s) (440, 570, 730): done in 412 ms",
+            "Start idling: 3 games (440, 570, 730): done in 412 ms",
             "The installer ended with exit code 1 at 12:30:45",
             "settings changed: farming.checkMinutes 10 → 15",
             "Listing 753-Trading Card (Foil) at 1.15",

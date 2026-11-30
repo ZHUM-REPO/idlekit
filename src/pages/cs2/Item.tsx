@@ -60,7 +60,7 @@ function Ladder({ title, levels, more, currency, empty }: { title: string; level
           </tbody>
         </table>
       )}
-      {levels.length + more > 8 && <div className="border-t border-line px-4 py-1.5 text-[12px] text-faint">and {numberText(levels.length + more - 8)} more price(s)</div>}
+      {levels.length + more > 8 && <div className="border-t border-line px-4 py-1.5 text-[12px] text-faint">and {plural(levels.length + more - 8, "more price")}</div>}
     </div>
   );
 }
@@ -283,7 +283,7 @@ export function ItemView({ steamId, item, onBack }: { steamId: string; item: Ope
               ))}
               {lines.length > 2 && (
                 <button type="button" className="mt-1 text-faint underline underline-offset-2 hover:text-ink" onClick={() => setAllLines((v) => !v)}>
-                  {allLines ? "Show less" : `Show ${lines.length - 2} more line(s)`}
+                  {allLines ? "Show less" : `Show ${plural(lines.length - 2, "more line")}`}
                 </button>
               )}
             </div>

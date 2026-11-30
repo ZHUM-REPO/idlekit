@@ -21,6 +21,20 @@ import type {
 export type Page = "library" | "idling" | "farming" | "achievements" | "market" | "cs2" | "events" | "accounts" | "settings" | "logs";
 const PAGES: Page[] = ["library", "idling", "farming", "achievements", "market", "cs2", "events", "accounts", "settings", "logs"];
 
+/** Each page by the name it has in the sidebar, for the log. */
+export const PAGE_NAMES: Record<Page, string> = {
+  library: "Library",
+  idling: "Idling",
+  farming: "Card Farming",
+  achievements: "Achievements",
+  market: "Market",
+  cs2: "CS2 Market",
+  events: "Upcoming Events",
+  accounts: "Accounts",
+  settings: "Settings",
+  logs: "Logs",
+};
+
 export interface Toast {
   id: number;
   kind: "info" | "ok" | "error";
@@ -271,7 +285,7 @@ export const useApp = create<State>((set, get) => ({
       snapshotSeq = b.seq ?? 0;
       const early = held.length;
       held.splice(0).forEach((run) => run());
-      if (early) logLine("debug", "ui", `${early} event(s) came in while the window started; the newer ones were applied`);
+      if (early) logLine("debug", "ui", `${early} ${early === 1 ? "event" : "events"} came in while the window started; the newer ones were applied`);
     } catch (e) {
       logLine("error", "ui", `IdleKit couldn't start: ${errorText(e)}`);
       set({ fatal: errorText(e) });
@@ -282,7 +296,7 @@ export const useApp = create<State>((set, get) => ({
   },
 
   go(page, opts) {
-    if (page !== get().page) logLine("info", "action", `Open the ${page} page`);
+    if (page !== get().page) logLine("info", "action", `Open the ${PAGE_NAMES[page]} page`);
     set({ page, ...(opts?.achAppid !== undefined ? { achAppid: opts.achAppid } : {}) });
   },
 
