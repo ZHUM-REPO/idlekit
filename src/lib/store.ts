@@ -85,8 +85,11 @@ interface State {
   noteAchievements(appid: number, count: number): void;
   saveSettings(patch: Partial<Settings>): Promise<void>;
   /** Like saveSettings, for a choice that keeps changing while it is made (a
-   *  color being dragged): shown at once, written once the changes pause. */
-  saveSettingsSoon(patch: Partial<Settings>): void;
+   *  color being dragged, a number being typed): shown at once, written once
+   *  the changes pause for `wait` ms (400 unless said). */
+  saveSettingsSoon(patch: Partial<Settings>, wait?: number): void;
+  /** Writes a change saveSettingsSoon is still holding back, now. */
+  flushSettings(): void;
   setAutostart(enabled: boolean): Promise<void>;
   checkForUpdates(): Promise<void>;
   installUpdate(): Promise<void>;
@@ -359,6 +362,7 @@ export const useApp = create<State>((set, get) => ({
     applyTheme(next);
     // This writes every setting, any held-back change included.
     clearTimeout(pendingWrite);
+    pendingWrite = undefined;
     try {
       await api.saveSettings(next);
     } catch (e) {
@@ -366,17 +370,22 @@ export const useApp = create<State>((set, get) => ({
     }
   },
 
-  saveSettingsSoon(patch) {
+  saveSettingsSoon(patch, wait = 400) {
     const cur = get().settings;
     if (!cur) return;
     const next = { ...cur, ...patch };
     set({ settings: next });
     applyTheme(next);
     clearTimeout(pendingWrite);
-    pendingWrite = setTimeout(() => {
-      const latest = get().settings;
-      if (latest) api.saveSettings(latest).catch((e) => get().toast(errorText(e), "error"));
-    }, 400);
+    pendingWrite = setTimeout(() => get().flushSettings(), wait);
+  },
+
+  flushSettings() {
+    if (pendingWrite === undefined) return;
+    clearTimeout(pendingWrite);
+    pendingWrite = undefined;
+    const latest = get().settings;
+    if (latest) api.saveSettings(latest).catch((e) => get().toast(errorText(e), "error"));
   },
 
   async setAutostart(enabled) {

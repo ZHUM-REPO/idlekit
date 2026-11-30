@@ -28,6 +28,17 @@ import { useKept } from "../lib/kept";
 import { namesByAppid, useActiveAccount, useApp, useEnsureGames } from "../lib/store";
 import type { AchItem, AchView, Account, GameEntry, StatItem } from "../lib/types";
 
+/**
+ * The unlock hours, for the pacing sentence. An older IdleKit could save a
+ * time half-typed (empty), and then the unlocker keeps to no hours at all:
+ * said so, rather than "only between  and ".
+ */
+function hoursText(start: string, end: string): string {
+  const time = /^\d{1,2}:\d{2}$/;
+  if (!time.test(start.trim()) || !time.test(end.trim())) return ", at any hour, since the unlock hours in Settings aren't set";
+  return `, only between ${timeText(start)} and ${timeText(end)}`;
+}
+
 type Tab = "manager" | "unlocker";
 
 export function AchievementsPage() {
@@ -812,7 +823,7 @@ function Unlocker({ account, running }: { account: Account; running: boolean }) 
               <div className="text-muted">
                 Unlocks one achievement at a time with a random {us.minDelayMinutes}–{us.maxDelayMinutes} minute gap,{" "}
                 {orderLabel}
-                {us.scheduleEnabled ? `, only between ${timeText(us.scheduleStart)} and ${timeText(us.scheduleEnd)}` : ""}. Protected
+                {us.scheduleEnabled ? hoursText(us.scheduleStart, us.scheduleEnd) : ""}. Protected
                 achievements are always skipped.{" "}
                 <button className="text-ink underline decoration-line-strong underline-offset-4 hover:decoration-ink" onClick={() => go("settings")}>
                   Change pacing

@@ -118,6 +118,19 @@ fn parse_hhmm(s: &str) -> Option<NaiveTime> {
     NaiveTime::parse_from_str(s.trim(), "%H:%M").ok()
 }
 
+/// Why the unlock hours, switched on, can't be kept to: one of them isn't a
+/// time (an older IdleKit could save one half-typed, as nothing). Unlocking
+/// then goes on at any hour, as it always has, and the log says why.
+fn hours_unread(us: &UnlockerSettings) -> Option<String> {
+    if !us.schedule_enabled || (parse_hhmm(&us.schedule_start).is_some() && parse_hhmm(&us.schedule_end).is_some()) {
+        return None;
+    }
+    Some(format!(
+        "the unlock hours are on, but {:?} to {:?} aren't both times, so unlocking goes on at any hour. Set them again in Settings",
+        us.schedule_start, us.schedule_end
+    ))
+}
+
 /// Seconds until the allowed window opens (0 when inside it). Handles windows
 /// that cross midnight, e.g. 22:00–02:00.
 pub fn secs_until_window(now: NaiveTime, start: NaiveTime, end: NaiveTime) -> i64 {
@@ -356,6 +369,9 @@ async fn unlock_game(
         return Ok(true);
     }
     logbus::info("unlocker", format!("{name}: {} to unlock", crate::words::count(todo.len(), "achievement")));
+    if let Some(why) = hours_unread(&us) {
+        logbus::warn("unlocker", format!("{name}: {why}"));
+    }
 
     for i in 0..todo.len() {
         let delay = delay_for(i, &todo, imported, &us, &mut rand::thread_rng());
@@ -416,6 +432,19 @@ mod tests {
 
     fn c(name: &str, pct: f64) -> Candidate {
         Candidate { api_name: name.into(), name: name.into(), percent: Some(pct) }
+    }
+
+    #[test]
+    fn unlock_hours_that_are_not_times_are_said_so() {
+        let on = |start: &str, end: &str| UnlockerSettings { schedule_enabled: true, schedule_start: start.into(), schedule_end: end.into(), ..Default::default() };
+        assert_eq!(hours_unread(&on("18:00", "23:30")), None);
+        assert_eq!(hours_unread(&on("7:05", "23:30")), None);
+        // Switched off, what they hold doesn't matter.
+        assert_eq!(hours_unread(&UnlockerSettings { schedule_start: String::new(), ..Default::default() }), None);
+        // An empty one, as an older IdleKit could leave a half-typed box.
+        let said = hours_unread(&on("", "23:30")).expect("an empty start is said");
+        assert!(said.contains(r#""" to "23:30""#) && said.contains("at any hour"), "{said}");
+        assert!(hours_unread(&on("18:00", "25:00")).is_some());
     }
 
     #[test]

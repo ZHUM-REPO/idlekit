@@ -144,6 +144,25 @@ const ACH_NAMES = [
   ["Online regular", "Win 50 online matches."],
 ];
 
+/** The settings that changed, a line each, written as config.rs writes them: `farming.checkMinutes: 10 → 15`. */
+function settingChanges(before: unknown, after: unknown): string[] {
+  const out: string[] = [];
+  const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  const show = (v: unknown) => {
+    const text = [...(JSON.stringify(v) ?? "null")];
+    return text.length > 80 ? `${text.slice(0, 80).join("")}…` : text.join("");
+  };
+  const walk = (path: string, a: unknown, b: unknown) => {
+    if (isObject(a) && isObject(b)) {
+      for (const key of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()) walk(path ? `${path}.${key}` : key, a[key] ?? null, b[key] ?? null);
+    } else if (JSON.stringify(a) !== JSON.stringify(b)) {
+      out.push(path.endsWith("Text") ? `${path}: changed` : `${path}: ${show(a)} → ${show(b)}`);
+    }
+  };
+  walk("", before, after);
+  return out;
+}
+
 /**
  * Steam's schedule as the preview shows it: dated from today, so there is
  * always something on and something coming. 10 AM Pacific is 18:00 UTC here,
@@ -190,6 +209,9 @@ export function createMock() {
   if (params.get("accent")) settings.accent = params.get("accent") as Settings["accent"];
   if (params.get("color")) settings.accentColor = `#${params.get("color")}`;
   if (params.get("cards")) settings.cardStyle = params.get("cards") as Settings["cardStyle"];
+  // `?hours=blank`: the unlock hours on with an empty start, as an IdleKit
+  // before 3.1 could save a time box left half-typed.
+  if (params.get("hours") === "blank") Object.assign(settings.unlocker, { scheduleEnabled: true, scheduleStart: "" });
   // `?hide=1` starts with "Hide NSFW games" on. `?nsfw=<appid>,<appid>` says
   // which sample games carry Steam's label (default: the one made-up sample).
   // `?content=down` leaves the content lookup unanswered, as when Steam can't
@@ -357,6 +379,14 @@ export function createMock() {
     { ts: now - 24 * 60_000, level: "info", scope: "farming", message: "Baldur's Gate 3: all card drops received" },
     { ts: now - 4 * 60_000, level: "info", scope: "idle", message: "1 game idling (farming)" },
   ];
+  /** A line for the Logs page, as the app sends one. */
+  const write = (level: LogLine["level"], scope: string, message: string) => {
+    const line = { ts: Date.now(), level, scope, message };
+    logs.push(line);
+    emit("log://line", line);
+  };
+  // The preview's own checks read what was written from here, without leaving the page they test.
+  (globalThis as { idlekitPreviewLogs?: LogLine[] }).idlekitPreviewLogs = logs;
 
   // `?inventory=big` adds 120 more cards, for a table that scrolls and a
   // price check that takes a while.
@@ -480,7 +510,11 @@ export function createMock() {
       if (params.get("accounts") === "slowfirst" && accountsAsked++ === 0) await delay(1200);
       return now;
     },
-    save_settings: ({ settings: s }) => Object.assign(settings, s),
+    save_settings: ({ settings: s }) => {
+      // One line per changed setting, as the app writes them.
+      for (const change of settingChanges(settings, s)) write("info", "settings", change);
+      Object.assign(settings, structuredClone(s));
+    },
     set_active_account: ({ steamId }) => {
       active = steamId;
     },
@@ -497,11 +531,7 @@ export function createMock() {
       if (mode === "down") return { ...list, fetchedAt: null, from: "built-in", error: "Valve's page couldn't be reached" };
       return list;
     },
-    log_event: ({ level, scope, message }) => {
-      const line = { ts: Date.now(), level, scope, message };
-      logs.push(line);
-      emit("log://line", line);
-    },
+    log_event: ({ level, scope, message }) => write(level, scope, message),
     open_log_file: () => undefined,
     clear_logs: () => {
       logs.length = 0;

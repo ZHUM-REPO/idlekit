@@ -2,6 +2,14 @@
 
 The section for the version being released becomes the text of its release page.
 
+## 3.1
+
+A fix for what was seen when 3.0 was checked on the Windows PC with the real Steam account. 2.9 found 3.0 and installed it by itself, and the fixes that could be seen there did what they were meant to.
+
+- **Settings wrote each number on the way to the one being typed.** Typing 10 over 5 wrote 1 for a moment (`log.txt`: 5 → 1, then 1 → 10), and 99 typed into "Most games at once" wrote 9 before it became 32; anything that read the settings in that moment got the 1 or the 9. A number now shows at once and is written once: when the typing pauses for a second, or straight away when the box or the page is left.
+- **The unlock hours were written a part at a time, and could be written empty.** Typing a time wrote each step ("18:00" → "" → "19:00" → "19:30" → "07:30"), and a box cleared and left was saved empty. With a time empty the unlocker kept to no hours at all, though they were switched on. A time is now written once, when it is whole, and a box cleared and left shows its time again. Hours an older version left empty are said to be unkept: the Unlocker tab says it unlocks "at any hour, since the unlock hours in Settings aren't set", and `log.txt` gives a warning when a game's unlocking starts.
+- The README's examples of log lines use the words the log uses now ("Start idling: 2 games", not "2 game(s)").
+
 ## 3.0
 
 Fixes for what a second bug hunt found in 2.9: on the Windows PC with the real Steam account, in every page of the browser preview at the smallest window and a large one, and in the code. Nothing was bought, listed or traded.

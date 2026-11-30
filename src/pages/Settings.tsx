@@ -10,6 +10,9 @@ import type { FarmingSettings, MarketSettings, Settings, UnlockerSettings } from
 
 type Theme = { id: Settings["theme"]; label: string; bg: string; panel: string; ink: string };
 
+/** How long typing in a number or time box pauses before what is typed is written. */
+const TYPING_PAUSE_MS = 1000;
+
 const DARK_THEMES: Theme[] = [
   { id: "graphite", label: "Graphite", bg: "#15171b", panel: "#22262c", ink: "#ebe8e2" },
   { id: "midnight", label: "Midnight", bg: "#0e1320", panel: "#1a2234", ink: "#e6eaf2" },
@@ -110,6 +113,8 @@ function Group({ title, children, note }: { title: string; children: ReactNode; 
 export function SettingsPage() {
   const s = useApp((st) => st.settings);
   const save = useApp((st) => st.saveSettings);
+  const saveSoon = useApp((st) => st.saveSettingsSoon);
+  const flush = useApp((st) => st.flushSettings);
   const dataDir = useApp((st) => st.dataDir);
   const helperFound = useApp((st) => st.helperFound);
   const desktop = useApp((st) => st.desktop);
@@ -119,6 +124,8 @@ export function SettingsPage() {
   // Amounts in the wallet's own currency once Steam has said which it is.
   const wallet = useMarketStore((m) => (account ? m.byAccount[account.steamId] : undefined));
   const money = wallet?.walletKnown ? currencyCode(wallet.wallet.currency) : "in your wallet's currency";
+  // A number still being typed is written when the page goes, however it is left.
+  useEffect(() => () => flush(), [flush]);
   if (!s) return null;
 
   const hasTray = !!desktop?.tray;
@@ -129,9 +136,16 @@ export function SettingsPage() {
   const farm = (patch: Partial<FarmingSettings>) => void save({ farming: { ...s.farming, ...patch } });
   const unl = (patch: Partial<UnlockerSettings>) => void save({ unlocker: { ...s.unlocker, ...patch } });
   const mkt = (patch: Partial<MarketSettings>) => void save({ market: { ...s.market, ...patch } });
+  // Numbers and times show at once and are written once the typing pauses, or
+  // when the box is left (the onBlur below), not each value on the way to the
+  // one meant: typing 10 over 5 used to write 1 for a moment.
+  const typed = (patch: Partial<Settings>) => saveSoon(patch, TYPING_PAUSE_MS);
+  const farmTyped = (patch: Partial<FarmingSettings>) => typed({ farming: { ...s.farming, ...patch } });
+  const unlTyped = (patch: Partial<UnlockerSettings>) => typed({ unlocker: { ...s.unlocker, ...patch } });
+  const mktTyped = (patch: Partial<MarketSettings>) => typed({ market: { ...s.market, ...patch } });
 
   return (
-    <div className="max-w-[880px] pb-12">
+    <div className="max-w-[880px] pb-12" onBlur={() => flush()}>
       <PageHeader title="Settings" sub="Changes save as you make them." />
       <div className="flex flex-col gap-5">
         <Group title="Appearance">
@@ -277,7 +291,7 @@ export function SettingsPage() {
 
         <Group title="Idling">
           <Field inline label="Most games at once" hint="Steam counts at most 32.">
-            <NumberInput value={s.maxIdleGames} min={1} max={32} onChange={(v) => void save({ maxIdleGames: Math.max(1, Math.min(32, v)) })} />
+            <NumberInput value={s.maxIdleGames} min={1} max={32} onChange={(v) => typed({ maxIdleGames: Math.max(1, Math.min(32, v)) })} />
           </Field>
           <Field
             inline
@@ -293,16 +307,16 @@ export function SettingsPage() {
           note="Phase 1 idles games under the playtime threshold together, since Steam usually holds back drops until then. Phase 2 farms the rest a few at a time."
         >
           <Field inline label="Phase 1 threshold" hint="Set to 0 to skip phase 1.">
-            <NumberInput value={s.farming.thresholdHours} min={0} max={20} step={0.5} suffix="hours" onChange={(v) => farm({ thresholdHours: Math.max(0, v) })} />
+            <NumberInput value={s.farming.thresholdHours} min={0} max={20} step={0.5} suffix="hours" onChange={(v) => farmTyped({ thresholdHours: Math.max(0, v) })} />
           </Field>
           <Field inline label="Games at once in phase 1">
-            <NumberInput value={s.farming.maxGames} min={1} max={32} onChange={(v) => farm({ maxGames: Math.max(1, Math.min(32, v)) })} />
+            <NumberInput value={s.farming.maxGames} min={1} max={32} onChange={(v) => farmTyped({ maxGames: Math.max(1, Math.min(32, v)) })} />
           </Field>
           <Field inline label="Games at once in phase 2" hint="One at a time drops cards fastest.">
-            <NumberInput value={s.farming.soloGames} min={1} max={32} onChange={(v) => farm({ soloGames: Math.max(1, Math.min(32, v)) })} />
+            <NumberInput value={s.farming.soloGames} min={1} max={32} onChange={(v) => farmTyped({ soloGames: Math.max(1, Math.min(32, v)) })} />
           </Field>
           <Field inline label="Check for drops every">
-            <NumberInput value={s.farming.checkMinutes} min={1} max={240} suffix="minutes" onChange={(v) => farm({ checkMinutes: Math.max(1, v) })} />
+            <NumberInput value={s.farming.checkMinutes} min={1} max={240} suffix="minutes" onChange={(v) => farmTyped({ checkMinutes: Math.max(1, v) })} />
           </Field>
           <Field inline label="Restart games at each check" hint="Briefly stopping a game often makes Steam hand out a pending drop.">
             <Switch label="Restart games at each check" checked={s.farming.restartOnCheck} onChange={(v) => farm({ restartOnCheck: v })} />
@@ -327,14 +341,14 @@ export function SettingsPage() {
         <Group title="Achievement unlocker">
           <Field inline label="Wait between unlocks" hint="A random time in this range, unless imported timing is used.">
             <span className="flex items-center gap-2">
-              <NumberInput value={s.unlocker.minDelayMinutes} min={1} max={1440} onChange={(v) => unl({ minDelayMinutes: Math.max(1, v) })} />
+              <NumberInput value={s.unlocker.minDelayMinutes} min={1} max={1440} onChange={(v) => unlTyped({ minDelayMinutes: Math.max(1, v) })} />
               <span className="text-faint">to</span>
               <NumberInput
                 value={s.unlocker.maxDelayMinutes}
                 min={1}
                 max={1440}
                 suffix="minutes"
-                onChange={(v) => unl({ maxDelayMinutes: Math.max(1, v) })}
+                onChange={(v) => unlTyped({ maxDelayMinutes: Math.max(1, v) })}
               />
             </span>
           </Field>
@@ -351,22 +365,18 @@ export function SettingsPage() {
           </Field>
           <Field inline label="Only unlock during set hours">
             <span className="flex items-center gap-2">
-              <input
-                type="time"
-                aria-label="Window start"
+              <TimeInput
+                label="Window start"
                 value={s.unlocker.scheduleStart}
                 disabled={!s.unlocker.scheduleEnabled}
-                onChange={(e) => unl({ scheduleStart: e.target.value })}
-                className={cx(inputClass, "num w-36 disabled:opacity-40")}
+                onChange={(v) => unlTyped({ scheduleStart: v })}
               />
               <span className="text-faint">to</span>
-              <input
-                type="time"
-                aria-label="Window end"
+              <TimeInput
+                label="Window end"
                 value={s.unlocker.scheduleEnd}
                 disabled={!s.unlocker.scheduleEnabled}
-                onChange={(e) => unl({ scheduleEnd: e.target.value })}
-                className={cx(inputClass, "num w-36 disabled:opacity-40")}
+                onChange={(v) => unlTyped({ scheduleEnd: v })}
               />
               <Switch label="Only unlock during set hours" checked={s.unlocker.scheduleEnabled} onChange={(v) => unl({ scheduleEnabled: v })} />
             </span>
@@ -375,7 +385,7 @@ export function SettingsPage() {
             <Switch label="Idle while unlocking" checked={s.unlocker.idleWhileUnlocking} onChange={(v) => unl({ idleWhileUnlocking: v })} />
           </Field>
           <Field inline label="Games unlocking at once">
-            <NumberInput value={s.unlocker.parallelGames} min={1} max={32} onChange={(v) => unl({ parallelGames: Math.max(1, Math.min(32, v)) })} />
+            <NumberInput value={s.unlocker.parallelGames} min={1} max={32} onChange={(v) => unlTyped({ parallelGames: Math.max(1, Math.min(32, v)) })} />
           </Field>
           <Field inline label="Imported timing speed" hint="1 copies the other player's pace; 0.5 goes twice as fast.">
             <NumberInput
@@ -384,7 +394,7 @@ export function SettingsPage() {
               max={20}
               step={0.05}
               suffix="×"
-              onChange={(v) => unl({ importedTimeScale: Math.max(0.05, v) })}
+              onChange={(v) => unlTyped({ importedTimeScale: Math.max(0.05, v) })}
             />
           </Field>
         </Group>
@@ -409,7 +419,7 @@ export function SettingsPage() {
               max={10}
               step={0.01}
               suffix={money}
-              onChange={(v) => mkt({ undercutCents: Math.max(0, Math.round(v * 100)) })}
+              onChange={(v) => mktTyped({ undercutCents: Math.max(0, Math.round(v * 100)) })}
             />
           </Field>
           <Field inline label="Never list below" hint="The price a buyer pays. 0 means no limit.">
@@ -419,7 +429,7 @@ export function SettingsPage() {
               max={1000}
               step={0.01}
               suffix={money}
-              onChange={(v) => mkt({ minPriceCents: Math.max(0, Math.round(v * 100)) })}
+              onChange={(v) => mktTyped({ minPriceCents: Math.max(0, Math.round(v * 100)) })}
             />
           </Field>
           <Field inline label="Never list above" hint="The price a buyer pays. 0 means no limit.">
@@ -429,7 +439,7 @@ export function SettingsPage() {
               max={10000}
               step={0.01}
               suffix={money}
-              onChange={(v) => mkt({ maxPriceCents: Math.max(0, Math.round(v * 100)) })}
+              onChange={(v) => mktTyped({ maxPriceCents: Math.max(0, Math.round(v * 100)) })}
             />
           </Field>
           <Field
@@ -437,7 +447,7 @@ export function SettingsPage() {
             label="Time between market requests"
             hint="Lower is faster. Below about 1 second Steam starts refusing requests; price checks then wait and slow down by themselves."
           >
-            <NumberInput value={s.market.delayMs} min={300} max={30000} step={100} suffix="ms" onChange={(v) => mkt({ delayMs: Math.max(300, v) })} />
+            <NumberInput value={s.market.delayMs} min={300} max={30000} step={100} suffix="ms" onChange={(v) => mktTyped({ delayMs: Math.max(300, v) })} />
           </Field>
         </Group>
 
@@ -542,6 +552,30 @@ function UpdateField() {
         )}
       </span>
     </Field>
+  );
+}
+
+/**
+ * A time of day. While it is typed in, the box holds what is typed and only a
+ * whole time counts: one cleared or left half-typed goes back to the time it
+ * had, and no empty time is saved (the unlocker would then not keep to the
+ * hours at all, with them switched on).
+ */
+function TimeInput({ label, value, disabled, onChange }: { label: string; value: string; disabled: boolean; onChange: (v: string) => void }) {
+  const [typing, setTyping] = useState<string | null>(null);
+  return (
+    <input
+      type="time"
+      aria-label={label}
+      value={typing ?? value}
+      disabled={disabled}
+      onChange={(e) => {
+        setTyping(e.target.value);
+        if (e.target.value) onChange(e.target.value);
+      }}
+      onBlur={() => setTyping(null)}
+      className={cx(inputClass, "num w-36 disabled:opacity-40")}
+    />
   );
 }
 
