@@ -203,7 +203,10 @@ function GamePanel({ account, game }: { account: Account; game: GameEntry }) {
     setLoading(true);
     setError(null);
     try {
-      setView(await api.achOpen(account.steamId, game.appid));
+      const opened = await api.achOpen(account.steamId, game.appid);
+      setView(opened);
+      // Known when Steam listed them, or said all there is (no warning).
+      if (opened.achievements.length > 0 || !opened.warning) useApp.getState().noteAchievements(game.appid, opened.achievements.length);
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -220,6 +223,9 @@ function GamePanel({ account, game }: { account: Account; game: GameEntry }) {
 
   const inQueue = account.unlockQueue.includes(game.appid);
   const unlocked = view?.achievements.filter((a) => a.achieved).length ?? 0;
+  // A game with no achievements has nothing for the unlocker: no queue button
+  // (only the one taking it out, if it got in).
+  const noAchievements = useApp((s) => s.achCounts[game.appid] === 0);
 
   return (
     <div className="min-w-0">
@@ -244,12 +250,14 @@ function GamePanel({ account, game }: { account: Account; game: GameEntry }) {
             </div>
           )}
         </div>
-        <Button
-          icon={inQueue ? <X size={14} /> : <Plus size={15} />}
-          onClick={() => void api.setInList(account.steamId, "unlockQueue", game.appid, !inQueue)}
-        >
-          {inQueue ? "Remove from unlock queue" : "Add to unlock queue"}
-        </Button>
+        {(inQueue || !noAchievements) && (
+          <Button
+            icon={inQueue ? <X size={14} /> : <Plus size={15} />}
+            onClick={() => void api.setInList(account.steamId, "unlockQueue", game.appid, !inQueue)}
+          >
+            {inQueue ? "Remove from unlock queue" : "Add to unlock queue"}
+          </Button>
+        )}
       </div>
 
       {!account.localActive ? null : loading && !view ? (

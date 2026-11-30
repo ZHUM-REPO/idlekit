@@ -197,6 +197,17 @@ export const QUIET_EVERY_MS = 60_000;
 /** Per quiet command: when it was last written down, and the runs since. */
 const quietSeen = new Map<string, { at: number; since: number }>();
 
+/** A stretch of time as it is read: "75 s", "12 min", "3 h 56 min". */
+export function span(ms: number): string {
+  const s = Math.round(ms / 1000);
+  if (s < 120) return `${s} s`;
+  const min = Math.round(s / 60);
+  if (min < 120) return `${min} min`;
+  const h = Math.floor(min / 60);
+  const rest = min % 60;
+  return rest ? `${h} h ${rest} min` : `${h} h`;
+}
+
 /** The line written when a command ends. A quiet command that worked gets a
  *  debug line at most once a minute, saying how often it ran meanwhile. */
 export function endLine(
@@ -216,7 +227,9 @@ export function endLine(
     seen.since += 1;
     return null;
   }
-  const more = seen?.since ? ` (and ${seen.since} more time(s) in the last ${Math.round((now - seen.at) / 1000)} s)` : "";
+  const more = seen?.since
+    ? ` (and ${seen.since} more ${seen.since === 1 ? "time" : "times"} in the last ${span(now - seen.at)})`
+    : "";
   quietSeen.set(cmd, { at: now, since: 0 });
   return { level: "debug", message: `${what}: done in ${Math.round(ms)} ms${more}` };
 }

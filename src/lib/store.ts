@@ -58,6 +58,8 @@ interface State {
   closePrompt: boolean;
   /** The version whose "update available" bar was put off. */
   updateDismissed: string | null;
+  /** Achievements per game (by app id), as last seen in the Achievement Manager. */
+  achCounts: Record<number, number>;
 
   init(): Promise<void>;
   go(page: Page, opts?: { achAppid?: number }): void;
@@ -65,6 +67,8 @@ interface State {
   refreshAccounts(): Promise<void>;
   refreshLocal(): Promise<void>;
   loadGames(steamId: string, refresh?: boolean): Promise<void>;
+  /** How many achievements a game was just seen to have. */
+  noteAchievements(appid: number, count: number): void;
   saveSettings(patch: Partial<Settings>): Promise<void>;
   /** Like saveSettings, for a choice that keeps changing while it is made (a
    *  color being dragged): shown at once, written once the changes pause. */
@@ -173,6 +177,7 @@ export const useApp = create<State>((set, get) => ({
   update: null,
   closePrompt: false,
   updateDismissed: null,
+  achCounts: {},
 
   async init() {
     // Once per window: React's development mode runs effects twice, and a
@@ -259,6 +264,7 @@ export const useApp = create<State>((set, get) => ({
         logs: b.logs.map((l) => ({ ...l, n: nextLine++ })),
         desktop: b.desktop,
         update: b.update,
+        achCounts: b.achievementCounts ?? {},
         page: initialPage ?? (b.accounts.length === 0 ? "accounts" : "library"),
         achAppid: initialAch,
       });
@@ -307,6 +313,10 @@ export const useApp = create<State>((set, get) => ({
     } catch {
       /* not fatal */
     }
+  },
+
+  noteAchievements(appid, count) {
+    if (get().achCounts[appid] !== count) set((s) => ({ achCounts: { ...s.achCounts, [appid]: count } }));
   },
 
   async loadGames(steamId, refresh = false) {

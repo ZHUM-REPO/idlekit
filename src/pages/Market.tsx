@@ -572,6 +572,7 @@ function Inventory({ account }: { account: Account }) {
         />
         <Button
           size="sm"
+          disabled={!shown.some((i) => i.count > 1)}
           onClick={() => {
             const dupes = shown.filter((i) => i.count > 1);
             setSelected(new Set(dupes.map((i) => i.marketHashName)));
@@ -580,7 +581,7 @@ function Inventory({ account }: { account: Account }) {
         >
           Select duplicates, keep one
         </Button>
-        <Button size="sm" variant="ghost" onClick={() => setSelected(new Set(shown.map((i) => i.marketHashName)))}>
+        <Button size="sm" variant="ghost" disabled={shown.length === 0} onClick={() => setSelected(new Set(shown.map((i) => i.marketHashName)))}>
           Select all
         </Button>
         <div className="ml-auto flex gap-2">
@@ -611,7 +612,17 @@ function Inventory({ account }: { account: Account }) {
       <HiddenNotice hiding={hiding} />
 
       {shown.length === 0 ? (
-        <Empty title="Nothing to sell here" body="No marketable items match this filter." />
+        // An empty inventory is said as such: "match this filter" only when a filter is set.
+        <Empty
+          title="Nothing to sell here"
+          body={
+            filter !== "all" || query.trim()
+              ? "No marketable items match this filter."
+              : (items ?? []).length === 0
+                ? "Your Steam inventory has no trading cards, backgrounds, emoticons or boosters."
+                : "None of the items in your Steam inventory can be sold on the Market."
+          }
+        />
       ) : (
         <div className="overflow-x-auto rounded-xl border border-line bg-panel">
           <table className="w-full text-left text-[13px]">
@@ -788,7 +799,7 @@ function Listings({ account }: { account: Account }) {
     <div>
       <ProgressBar />
       <div className="mb-3 flex items-center gap-2">
-        <Button size="sm" variant="ghost" onClick={() => setSelected(new Set(list.map((l) => l.listingId)))}>
+        <Button size="sm" variant="ghost" disabled={list.length === 0} onClick={() => setSelected(new Set(list.map((l) => l.listingId)))}>
           Select all
         </Button>
         <div className="ml-auto flex gap-2">

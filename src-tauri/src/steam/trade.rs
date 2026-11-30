@@ -279,7 +279,7 @@ pub async fn partner_inventory(ws: &WebSession, link: &TradeLink) -> Result<Vec<
         }
     }
     crate::logbus::debug("trade", format!("Steam didn't show the other player's items for an offer (HTTP {status}); reading their inventory as anyone sees it"));
-    let text = ws.get_text(&community_url(&format!("/inventory/{partner}/{}/{}?l=english&count=2000", cs2::APP, cs2::CONTEXT))).await?;
+    let text = ws.get_data(&community_url(&format!("/inventory/{partner}/{}/{}?l=english&count=2000", cs2::APP, cs2::CONTEXT))).await?;
     let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if v.is_null() {
         bail!("Steam shows none of the other player's CS2 items: their inventory is private, or the trade link is no longer good");

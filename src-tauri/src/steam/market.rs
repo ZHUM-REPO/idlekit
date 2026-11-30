@@ -384,7 +384,7 @@ pub async fn inventory(ws: &WebSession) -> Result<Vec<InvItem>> {
         if let Some(s) = &start {
             url.push_str(&format!("&start_assetid={s}"));
         }
-        let text = ws.get_text(&url).await?;
+        let text = ws.get_data(&url).await?;
         let v: Value = serde_json::from_str(&text).context("inventory JSON")?;
         if v.is_null() {
             bail!("Steam returned no inventory (is it private?)");
@@ -489,7 +489,7 @@ pub async fn order_book_by_id(ws: &WebSession, item_nameid: u64, currency: u32) 
     let url = community_url(&format!(
         "/market/itemordershistogram?country=US&language=english&currency={currency}&item_nameid={item_nameid}&two_factor=0&norender=1"
     ));
-    let text = ws.get_text_or_busy(&url).await?;
+    let text = ws.get_data_or_busy(&url).await?;
     let v: Value = serde_json::from_str(&text).context("order book JSON")?;
     if v.get("success").and_then(Value::as_i64) != Some(1) {
         bail!("Steam refused the price lookup");
@@ -811,7 +811,7 @@ pub async fn my_listings(ws: &WebSession) -> Result<Vec<Listing>> {
     let mut start = 0u32;
     loop {
         let url = community_url(&format!("/market/mylistings/render/?query=&start={start}&count=100"));
-        let text = ws.get_text(&url).await?;
+        let text = ws.get_data(&url).await?;
         let v: Value = serde_json::from_str(&text).context("listings JSON")?;
         if v.get("success").and_then(Value::as_bool) != Some(true) {
             bail!("Steam did not return your listings (web session expired?)");

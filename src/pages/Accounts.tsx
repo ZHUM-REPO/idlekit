@@ -442,7 +442,7 @@ function WebSessionModal({ account, onClose }: { account: Account; onClose: () =
           </div>
         </div>
       ) : (
-        <SignIn method={method} mode={account.mode} onDone={onClose} expectSteamId={account.steamId} />
+        <SignIn method={method} mode={account.mode} onDone={onClose} expectSteamId={account.steamId} accountName={account.accountName} />
       )}
     </Modal>
   );
@@ -453,15 +453,18 @@ function SignIn({
   mode,
   onDone,
   expectSteamId,
+  accountName,
 }: {
   method: "qr" | "password";
   mode: Mode;
   onDone: () => void;
   expectSteamId?: string;
+  /** Signing in again to an account IdleKit has: its sign-in name, filled in. */
+  accountName?: string;
 }) {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const ev = useApp((s) => (sessionId ? s.auth[sessionId] : undefined));
-  const [username, setUsername] = useState("");
+  const [username, setUsername] = useState(accountName ?? "");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [svg, setSvg] = useState<string | null>(null);
@@ -582,6 +585,8 @@ function SignIn({
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               autoComplete="current-password"
+              // The name is filled in for a known account: the password is what is left to type.
+              autoFocus={!!accountName}
               className="w-full"
             />
           </Field>

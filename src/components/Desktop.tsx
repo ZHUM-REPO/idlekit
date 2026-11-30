@@ -74,7 +74,8 @@ export function UpdateBar() {
 export function CloseDialog() {
   const open = useApp((s) => s.closePrompt);
   const answer = useApp((s) => s.answerClose);
-  const [remember, setRemember] = useState(true);
+  // Unticked: one answer is not a standing choice unless asked to be.
+  const [remember, setRemember] = useState(false);
   if (!open) return null;
 
   return (

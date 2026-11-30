@@ -1,4 +1,4 @@
-import { Check, Ellipsis, Play, Plus, RefreshCw, Search, Square, Star, Trophy } from "lucide-react";
+import { Ban, Check, Ellipsis, Layers, ListPlus, ListX, Play, Plus, RefreshCw, Repeat, Rocket, Search, Square, Star, Trash2, Trophy } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GameArt } from "../components/GameArt";
 import { HiddenNotice } from "../components/HiddenNotice";
@@ -327,7 +327,7 @@ export function LibraryPage() {
   );
 }
 
-const MENU_WIDTH = 240;
+const MENU_WIDTH = 256;
 
 /**
  * One game in the grid. Memoized, and given only what is about this game, so
@@ -481,7 +481,10 @@ function TileMenu({
 }) {
   const go = useApp((s) => s.go);
   const account = useActiveAccount();
+  // Seen in the Achievement Manager to have none: nothing for the unlocker.
+  const noAchievements = useApp((s) => s.achCounts[game.appid] === 0);
   if (!account) return null;
+  const queued = account.unlockQueue.includes(game.appid);
   return (
     <div
       ref={ref}
@@ -498,16 +501,28 @@ function TileMenu({
       >
         <Trophy size={14} /> Achievements
       </MenuItem>
-      <MenuItem onClick={onBoost}>Boost playtime…</MenuItem>
+      <MenuItem onClick={onBoost}>
+        <Rocket size={14} /> Boost playtime…
+      </MenuItem>
       <MenuItem onClick={() => toggle("autoIdle", !account.autoIdle.includes(game.appid))}>
-        {account.autoIdle.includes(game.appid) ? "Remove from auto-idle" : "Add to auto-idle"}
+        <Repeat size={14} /> {account.autoIdle.includes(game.appid) ? "Remove from auto-idle" : "Add to auto-idle"}
       </MenuItem>
       <MenuItem onClick={() => toggle("farmBlacklist", !account.farmBlacklist.includes(game.appid))}>
-        {account.farmBlacklist.includes(game.appid) ? "Allow card farming" : "Never farm cards for this game"}
+        {account.farmBlacklist.includes(game.appid) ? (
+          <>
+            <Layers size={14} /> Allow card farming
+          </>
+        ) : (
+          <>
+            <Ban size={14} /> Never farm cards for this game
+          </>
+        )}
       </MenuItem>
-      <MenuItem onClick={() => toggle("unlockQueue", !account.unlockQueue.includes(game.appid))}>
-        {account.unlockQueue.includes(game.appid) ? "Remove from unlock queue" : "Add to unlock queue"}
-      </MenuItem>
+      {(queued || !noAchievements) && (
+        <MenuItem onClick={() => toggle("unlockQueue", !queued)}>
+          {queued ? <ListX size={14} /> : <ListPlus size={14} />} {queued ? "Remove from unlock queue" : "Add to unlock queue"}
+        </MenuItem>
+      )}
       {game.manual && (
         <MenuItem
           danger
@@ -516,7 +531,7 @@ function TileMenu({
             void api.removeManualGame(steamId, game.appid).then(() => useApp.getState().loadGames(steamId));
           }}
         >
-          Remove from library
+          <Trash2 size={14} /> Remove from library
         </MenuItem>
       )}
     </div>

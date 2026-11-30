@@ -194,16 +194,16 @@ function Farming({ account }: { account: Account }) {
       <HiddenNotice hiding={hiding} />
 
       {games.length === 0 ? (
-        !noWeb && (
+        !noWeb &&
+        // A badge check, or a run, that found nothing: said as found, not as "no data".
+        (preview || status?.phase === "done" ? (
           <Empty
-            title={status?.phase === "done" ? "Nothing left to farm" : "No badge data yet"}
-            body={
-              status?.phase === "done"
-                ? "Every game you own has dropped all of its cards."
-                : "Check badges to list your games that still have card drops."
-            }
+            title="No card drops left"
+            body="Your badge pages show no game with card drops left. Games without trading cards never drop any."
           />
-        )
+        ) : (
+          <Empty title="No badge data yet" body="Check badges to list your games that still have card drops." />
+        ))
       ) : rows.length === 0 ? (
         <p className="text-muted">
           <span className="num text-ink">{unseen}</span> {unseen === 1 ? "game" : "games"} with card drops, not shown here.

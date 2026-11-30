@@ -75,6 +75,24 @@ pub struct GameEntry {
 /// The shortest gap between two lookups of an account's unnamed games.
 const ASK_FOR_NAMES_EVERY: Duration = Duration::from_secs(60);
 
+/// A games list is read again from Steam, behind the saved one that is
+/// shown at once, the first time it is asked for in a run and when it is
+/// older than this: playtime and new games show up without Refresh.
+const GAMES_FRESH_FOR: Duration = Duration::from_secs(6 * 3600);
+
+/// Saved sign-ins Steam refused, by account (a fingerprint, never the
+/// sign-in itself): kept on disk, so the Accounts page still says so after
+/// a restart and Steam isn't asked about them again.
+const REFUSED_FILE: &str = "refused_sign_ins.json";
+
+/// How many achievements each game opened in the Achievement Manager has, by
+/// app id: the unlock queue isn't offered for a game known to have none.
+const ACH_COUNTS_FILE: &str = "achievement_counts.json";
+
+fn load_refused(data_dir: &std::path::Path) -> HashMap<String, u64> {
+    std::fs::read_to_string(data_dir.join(REFUSED_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
 #[derive(Clone)]
 pub struct App(Arc<Inner>);
 
@@ -121,6 +139,11 @@ pub struct Inner {
     store_names: Mutex<HashMap<u32, String>>,
     /// Accounts whose unnamed games are being asked about, and since when.
     naming: Mutex<HashMap<String, Instant>>,
+    /// When each account's games list was last read from Steam in this run
+    /// (or a reading was started).
+    games_read: Mutex<HashMap<String, Instant>>,
+    /// Achievements per game, as last seen in the Achievement Manager.
+    ach_counts: Mutex<HashMap<u32, u32>>,
     /// appids with an open Achievement Manager view (keeps their helper alive)
     pub ach_open: Mutex<HashSet<u32>>,
     /// Each game's global unlock rates, and when they were fetched.
@@ -188,6 +211,8 @@ impl App {
 
     pub fn new(data_dir: PathBuf, pictures_dir: PathBuf) -> Self {
         let config = Config::load(&data_dir);
+        let refused = load_refused(&data_dir);
+        let ach_counts = std::fs::read_to_string(data_dir.join(ACH_COUNTS_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let art = ArtResolver::new(&data_dir);
         let cm = CmManager::new(Some(data_dir.join(crate::steam::cm::SERVERS_FILE)), webapi::http_client());
         Self(Arc::new(Inner {
@@ -205,11 +230,13 @@ impl App {
             unlocker: UnlockerManager::default(),
             web: Mutex::new(HashMap::new()),
             web_refresh: Mutex::new(HashMap::new()),
-            refused_sign_ins: Mutex::new(HashMap::new()),
+            refused_sign_ins: Mutex::new(refused),
             web_failures: Mutex::new(HashMap::new()),
             games: Mutex::new(HashMap::new()),
             store_names: Mutex::new(HashMap::new()),
             naming: Mutex::new(HashMap::new()),
+            games_read: Mutex::new(HashMap::new()),
+            ach_counts: Mutex::new(ach_counts),
             ach_open: Mutex::new(HashSet::new()),
             ach_percents: Mutex::new(HashMap::new()),
             market_cancel: AtomicBool::new(false),
@@ -567,7 +594,7 @@ impl App {
         let token = match minted {
             Ok(Ok(token)) => token,
             Ok(Err(e)) if e.refusal == Refusal::SignIn => {
-                self.refused_sign_ins.locked().insert(steam_id.to_string(), print);
+                self.note_refused(steam_id, print);
                 // The Accounts page says so at once.
                 self.emit_accounts();
                 logbus::error("web", format!("{who}: Steam refused the saved sign-in ({e}, after {ms} ms); sign in to this account again"));
@@ -606,8 +633,20 @@ impl App {
         WebSession::from_access_token(steam_id, &token)
     }
 
-    /// Whether Steam refused the account's saved sign-in during this run (and
-    /// no new one has been saved since).
+    /// Notes that Steam refused this saved sign-in, on disk too. Accounts
+    /// whose saved sign-in has changed since theirs was refused are let go.
+    fn note_refused(&self, steam_id: &str, print: u64) {
+        let mut refused = self.refused_sign_ins.locked();
+        refused.insert(steam_id.to_string(), print);
+        refused.retain(|id, p| secrets::get(&secrets::refresh_token_key(id)).is_some_and(|t| fingerprint(&t) == *p));
+        let kept = serde_json::to_string(&*refused).map_err(anyhow::Error::from).and_then(|text| Ok(std::fs::write(self.data_dir.join(REFUSED_FILE), text)?));
+        if let Err(e) = kept {
+            logbus::warn("web", format!("Couldn't keep on disk that Steam refused a saved sign-in: {e:#}"));
+        }
+    }
+
+    /// Whether Steam refused the account's saved sign-in (and no new one has
+    /// been saved since), in this run or an earlier one.
     pub fn sign_in_refused(&self, steam_id: &str) -> bool {
         let Some(print) = self.refused_sign_ins.locked().get(steam_id).copied() else { return false };
         secrets::get(&secrets::refresh_token_key(steam_id)).is_some_and(|t| fingerprint(&t) == print)
@@ -840,9 +879,11 @@ impl App {
     pub async fn load_games(&self, steam_id: &str, force: bool) -> Result<Vec<GameEntry>> {
         if !force {
             if let Some(g) = self.cached_games(steam_id) {
+                self.read_games_again_if_old(steam_id);
                 return Ok(self.name_the_unnamed(steam_id, g).await);
             }
         }
+        self.games_read.locked().insert(steam_id.to_string(), Instant::now());
         let account = self.account(steam_id)?;
         let mut errors = Vec::new();
         let mut owned: Option<Vec<OwnedGame>> = None;
@@ -911,6 +952,59 @@ impl App {
         let entries = self.entries(owned, &account);
         self.games.locked().insert(steam_id.to_string(), entries.clone());
         Ok(self.name_the_unnamed(steam_id, entries).await)
+    }
+
+    /// A saved games list that wasn't read from Steam in this run, or was
+    /// read more than [`GAMES_FRESH_FOR`] ago, is read again in the
+    /// background; the window is told when the new one is in.
+    fn read_games_again_if_old(&self, steam_id: &str) {
+        {
+            let mut read = self.games_read.locked();
+            let why = match read.get(steam_id) {
+                None => "the saved one is from an earlier run",
+                Some(at) if at.elapsed() >= GAMES_FRESH_FOR => "the one shown is more than 6 hours old",
+                Some(_) => return,
+            };
+            read.insert(steam_id.to_string(), Instant::now());
+            logbus::info("library", format!("{}: reading the games list from Steam again: {why}", logbus::label(steam_id)));
+        }
+        let app = self.clone();
+        let steam_id = steam_id.to_string();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            match app.load_games(&steam_id, true).await {
+                Ok(games) => {
+                    logbus::info(
+                        "library",
+                        format!("{}: games list read again from Steam: {} game(s) in {} ms", logbus::label(&steam_id), games.len(), started.elapsed().as_millis()),
+                    );
+                    logbus::emit("games://updated", steam_id);
+                }
+                Err(e) => logbus::warn("library", format!("{}: the games list couldn't be read again from Steam, the saved one stays: {e:#}", logbus::label(&steam_id))),
+            }
+        });
+    }
+
+    /// How many achievements a game has, as last seen in the Achievement
+    /// Manager; `None` for one not opened there yet.
+    pub fn achievement_count(&self, appid: u32) -> Option<u32> {
+        self.ach_counts.locked().get(&appid).copied()
+    }
+
+    pub fn achievement_counts(&self) -> HashMap<u32, u32> {
+        self.ach_counts.locked().clone()
+    }
+
+    /// Notes how many achievements a game has, on disk too when it changed.
+    pub fn note_achievement_count(&self, appid: u32, count: u32) {
+        let mut counts = self.ach_counts.locked();
+        if counts.insert(appid, count) == Some(count) {
+            return;
+        }
+        let kept = serde_json::to_string(&*counts).map_err(anyhow::Error::from).and_then(|text| Ok(std::fs::write(self.data_dir.join(ACH_COUNTS_FILE), text)?));
+        if let Err(e) = kept {
+            logbus::warn("achievements", format!("Couldn't keep the number of achievements of app {appid} on disk: {e:#}"));
+        }
     }
 
     /// Re-merge manual games after the user edits that list.
@@ -1180,6 +1274,40 @@ mod tests {
         secrets::set(&secrets::refresh_token_key(sid), &token(sid, 200 * 86_400, "refresh-2")).unwrap();
         let e = app.web_session(sid).await.err().expect("an error").to_string();
         assert!(e.contains("Couldn't get a web session from Steam right now"), "{e}");
+        clean(sid, dir);
+    }
+
+    #[test]
+    fn the_number_of_achievements_seen_is_kept_across_a_restart() {
+        let sid = "76561197960265014";
+        let (app, dir) = app_with("ach-counts", sid);
+        assert_eq!(app.achievement_count(1966720), None);
+        app.note_achievement_count(1966720, 0);
+        app.note_achievement_count(440, 520);
+        let again = App::new(dir.clone(), dir.join("pictures"));
+        assert_eq!((again.achievement_count(1966720), again.achievement_count(440)), (Some(0), Some(520)));
+        assert_eq!(again.achievement_counts().len(), 2);
+        drop((app, again));
+        clean(sid, dir);
+    }
+
+    #[test]
+    fn a_refused_sign_in_is_still_known_after_a_restart() {
+        let sid = "76561197960265013";
+        let (app, dir) = app_with("refused-kept", sid);
+        let refresh = token(sid, 200 * 86_400, "refresh");
+        secrets::set(&secrets::refresh_token_key(sid), &refresh).unwrap();
+        app.note_refused(sid, fingerprint(&refresh));
+        assert!(app.sign_in_refused(sid));
+        let text = std::fs::read_to_string(dir.join(REFUSED_FILE)).unwrap();
+        assert!(!text.contains(&refresh) && !text.contains("refresh"), "only a fingerprint goes on disk: {text}");
+        // IdleKit starts again: still known, so the Accounts page says so.
+        let again = App::new(dir.clone(), dir.join("pictures"));
+        assert!(again.sign_in_refused(sid));
+        // Signed in again: the new sign-in isn't the refused one.
+        secrets::set(&secrets::refresh_token_key(sid), &token(sid, 200 * 86_400, "refresh-2")).unwrap();
+        assert!(!again.sign_in_refused(sid));
+        drop((app, again));
         clean(sid, dir);
     }
 

@@ -22,6 +22,9 @@ use steamworks::{Client, SteamAPIInitError, UserStatsReceived, UserStatsStored};
 const IDLE_PUMP: Duration = Duration::from_millis(250);
 /// How long Steam gets to load a game's stats the first time they are needed.
 const STATS_WAIT: Duration = Duration::from_secs(8);
+/// After Steam says a game's stats are in, how long its achievement list
+/// gets to show up: the answer to IdleKit's own request can come first.
+const LIST_GRACE: Duration = Duration::from_secs(1);
 const STORE_WAIT: Duration = Duration::from_secs(8);
 
 // 0 = waiting, 1 = received OK, 2 = received with an error (game has no stats, etc.)
@@ -74,9 +77,18 @@ struct Helper {
 
 /// What ends the wait for a game's stats. Current Steam clients load them when
 /// the game starts and send no callback for it, so the achievement list
-/// showing up counts as much as the callback older clients send.
+/// showing up counts as much as the callback. The helper asks for the stats
+/// itself as well, so that a callback comes also for a game with stats and
+/// no achievements, which shows neither sign otherwise and was waited on
+/// for the whole of [`STATS_WAIT`].
 fn stats_settled(callback: u8, achievements_listed: bool) -> bool {
     callback != STATS_PENDING || achievements_listed
+}
+
+/// Whether the achievement list gets [`LIST_GRACE`] to show up after the
+/// wait: when Steam said the stats are in, yet no list is there (yet).
+fn list_may_follow(callback: u8, achievements_listed: bool) -> bool {
+    callback == STATS_OK && !achievements_listed
 }
 
 impl Helper {
@@ -97,13 +109,31 @@ impl Helper {
 
     fn wait_for_stats(&self) -> Result<(), String> {
         if !self.stats_waited.get() {
+            let started = Instant::now();
             let state = self.stats_state.clone();
             let stats = self.client.user_stats();
-            self.pump_until(STATS_WAIT, || {
+            stats.request_user_stats(self.client.user().steam_id().raw());
+            let settled = self.pump_until(STATS_WAIT, || {
                 stats_settled(state.load(Ordering::SeqCst), stats.get_num_achievements().is_ok())
             });
-            // A game with no achievements shows neither sign. Having waited once
-            // is enough: without this, every later command would wait again.
+            if list_may_follow(state.load(Ordering::SeqCst), stats.get_num_achievements().is_ok()) {
+                self.pump_until(LIST_GRACE, || stats.get_num_achievements().is_ok());
+            }
+            // Written to IdleKit's log (as the helper's own line): how long
+            // the stats took, and by which sign.
+            eprintln!(
+                "stats: {} after {} ms (Steam's answer: {}, achievements listed: {})",
+                if settled { "in" } else { "not in, waited out" },
+                started.elapsed().as_millis(),
+                match state.load(Ordering::SeqCst) {
+                    STATS_OK => "ok",
+                    STATS_FAILED => "no stats",
+                    _ => "none",
+                },
+                if stats.get_num_achievements().is_ok() { "yes" } else { "no" },
+            );
+            // Having waited once is enough: without this, every later command
+            // would wait again.
             self.stats_waited.set(true);
         }
         match self.stats_state.load(Ordering::SeqCst) {
@@ -313,8 +343,18 @@ mod tests {
         assert!(!stats_settled(STATS_PENDING, false));
         // current Steam clients: no callback, but the list is there
         assert!(stats_settled(STATS_PENDING, true));
-        // older clients: the callback, whatever it says
+        // older clients, and the helper's own request: the callback, whatever it says
         assert!(stats_settled(STATS_OK, false));
         assert!(stats_settled(STATS_FAILED, false));
+    }
+
+    #[test]
+    fn only_stats_said_to_be_in_give_the_list_a_moment() {
+        // A game with stats: its list may come just after Steam's answer.
+        assert!(list_may_follow(STATS_OK, false));
+        // Already there, or a game with no stats at all: nothing to wait for.
+        assert!(!list_may_follow(STATS_OK, true));
+        assert!(!list_may_follow(STATS_FAILED, false));
+        assert!(!list_may_follow(STATS_PENDING, false));
     }
 }

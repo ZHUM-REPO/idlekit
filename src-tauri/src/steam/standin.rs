@@ -31,6 +31,7 @@ const PROTOBUF: u32 = 0x8000_0000;
 const OK: i32 = 1;
 const FAIL: i32 = 2;
 const ACCESS_DENIED: i32 = 15;
+const SERVICE_UNAVAILABLE: i32 = 20;
 const WEB_SIGN_IN: &str = "Authentication.GenerateAccessTokenForApp#1";
 
 /// Something shaped like one of Steam's tokens: readable, signed by nobody.
@@ -64,6 +65,9 @@ struct State {
     forgotten: HashSet<String>,
     web_sign_ins: usize,
     sign_offs: usize,
+    /// How many of the next sign-ons are answered ServiceUnavailable, as a
+    /// busy Steam server answers.
+    busy: usize,
 }
 
 pub struct Standin {
@@ -113,6 +117,11 @@ impl Standin {
     /// Stops taking a saved sign-in, as Steam does for one signed out everywhere.
     pub fn forget(&self, saved: &str) {
         self.state.lock().unwrap().forgotten.insert(saved.to_string());
+    }
+
+    /// Answers the next `sign_ons` sign-ons ServiceUnavailable.
+    pub fn busy(&self, sign_ons: usize) {
+        self.state.lock().unwrap().busy = sign_ons;
     }
 
     pub fn sign_ons(&self) -> Vec<SignOn> {
@@ -166,14 +175,16 @@ async fn serve(socket: tokio::net::TcpStream, state: Arc<Mutex<State>>) {
             let Ok(logon) = CMsgClientLogon::parse_from_bytes(body) else { break };
             let saved = logon.access_token().to_string();
             let remembered = logon.should_remember_password();
-            let accepted = {
+            let (accepted, busy) = {
                 let mut state = state.lock().unwrap();
-                let accepted = !saved.is_empty() && !state.forgotten.contains(&saved);
+                let busy = state.busy > 0;
+                state.busy = state.busy.saturating_sub(1);
+                let accepted = !busy && !saved.is_empty() && !state.forgotten.contains(&saved);
                 state.sign_ons.push(SignOn { account: logon.account_name().to_string(), remembered, accepted });
-                accepted
+                (accepted, busy)
             };
             let mut response = CMsgClientLogonResponse::new();
-            response.set_eresult(if accepted { OK } else { ACCESS_DENIED });
+            response.set_eresult(if accepted { OK } else if busy { SERVICE_UNAVAILABLE } else { ACCESS_DENIED });
             response.set_heartbeat_seconds(9);
             response.set_client_supplied_steamid(header.steamid());
             let _ = write.send(frame(EMsg::k_EMsgClientLogOnResponse, &answer_header, &response)).await;

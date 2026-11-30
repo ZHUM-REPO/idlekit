@@ -275,6 +275,11 @@ pub fn run() {
             // Pictures are bulky and can always be fetched again, so they go
             // in the cache folder (%LOCALAPPDATA% on Windows), not with the settings.
             let pictures_dir = app.path().app_cache_dir()?.join(steam::pictures::FOLDER);
+            // Requests to Steam's web pages say they come from a Chrome as new
+            // as the PC's web view (WebView2 and Chrome share their numbers).
+            // Before any client is made, since each takes it when it is made.
+            let webview = tauri::webview_version().unwrap_or_else(|_| "unknown".into());
+            let browser = if cfg!(windows) { steam::webapi::use_browser_version(&webview) } else { steam::webapi::browser_major() };
             let state = App::new(data_dir.clone(), pictures_dir);
             // Names first, so nothing written to the file can carry one.
             state.hide_names();
@@ -290,10 +295,11 @@ pub fn run() {
                     updates::shown(env!("CARGO_PKG_VERSION")),
                     std::env::consts::OS,
                     std::env::consts::ARCH,
-                    tauri::webview_version().unwrap_or_else(|_| "unknown".into()),
+                    webview,
                     if std::env::args().any(|arg| arg == desktop::AUTOSTART_ARG) { "yes" } else { "no" },
                 ),
             );
+            logbus::debug("app", format!("Steam's web pages are asked the way Chrome {browser} on Windows asks them"));
             if let Ok(res) = app.path().resource_dir() {
                 state.helpers.add_lib_dir(res.join("resources"));
                 state.helpers.add_lib_dir(res);

@@ -31,6 +31,14 @@ use steam_vent_proto_steam::steammessages_player_steamclient::CPlayer_GetOwnedGa
 /// GameID of a "non-Steam game" shortcut; Steam shows `game_extra_info` as its name.
 const CUSTOM_STATUS_GAME_ID: u64 = 15_190_414_816_125_648_896;
 const RECONNECT_DELAYS: [u64; 7] = [5, 15, 30, 60, 120, 300, 600];
+
+/// When Steam turns away the first try to connect with trouble of its own
+/// (ServiceUnavailable, TryAnotherCM), it is tried once more after this
+/// pause before the window is told: Steam was seen to take the second.
+#[cfg(not(test))]
+const ONE_MORE_TRY_AFTER: Duration = Duration::from_secs(RECONNECT_DELAYS[0]);
+#[cfg(test)]
+const ONE_MORE_TRY_AFTER: Duration = Duration::from_millis(300);
 /// Pauses, in seconds, after Steam says it is limiting sign-ins. Trying
 /// again sooner only keeps the limit in place.
 const RATE_LIMIT_DELAYS: [u64; 3] = [15 * 60, 30 * 60, 60 * 60];
@@ -174,7 +182,7 @@ impl CmSession {
             .await
             .map_err(|_| anyhow!("could not set status: Steam's server didn't take the message within {} s", SEND_TIMEOUT.as_secs()))?
             .map_err(|e| anyhow!("could not set status: {e}"))?;
-        logbus::debug("direct", format!("{}: set online status {state}", logbus::label(&self.steam_id)));
+        logbus::debug("direct", format!("{}: set online status to {}", logbus::label(&self.steam_id), persona_word(state)));
         Ok(())
     }
 }
@@ -339,6 +347,21 @@ impl Default for CmManager {
 }
 
 /// A pause in words: "5 s", "2 min", "1 h".
+/// A Steam online status by name, as Steam's own menus name them.
+fn persona_word(state: u32) -> String {
+    match state {
+        0 => "Offline".into(),
+        1 => "Online".into(),
+        2 => "Busy".into(),
+        3 => "Away".into(),
+        4 => "Snooze".into(),
+        5 => "Looking to trade".into(),
+        6 => "Looking to play".into(),
+        7 => "Invisible".into(),
+        n => format!("state {n}"),
+    }
+}
+
 fn wait_words(secs: u64) -> String {
     match secs {
         0..=89 => format!("{secs} s"),
@@ -549,33 +572,50 @@ impl CmManager {
         s.set_status("connecting", "");
         logbus::info("direct", format!("{who}: connecting to Steam"));
         let started = Instant::now();
-        match self.open(&who, &account_name, &token).await {
-            Ok(conn) => {
-                self.install(s.clone(), conn, Some(started.elapsed())).await;
-                Ok(())
-            }
-            Err(e) => {
-                let msg = describe(&e);
-                let gen = s.generation.load(Ordering::SeqCst);
-                match refusal(&e) {
-                    Refusal::SignIn => {
-                        s.wanted.store(false, Ordering::SeqCst);
-                        logbus::warn("direct", format!("{who}: Steam refused the saved sign-in ({msg}); sign in again"));
-                        s.set_status("error", format!("Steam refused the saved sign-in ({msg}). Sign in again."));
-                    }
-                    Refusal::RateLimited => {
-                        logbus::warn("direct", format!("{who}: couldn't connect: {msg}"));
-                        s.set_status("reconnecting", format!("{msg}. IdleKit tries again later."));
-                        self.schedule_reconnect(s.clone(), gen, 0, Next::Later);
-                    }
-                    Refusal::Trouble => {
-                        logbus::warn("direct", format!("{who}: couldn't connect: {msg}"));
-                        s.set_status("error", msg.clone());
-                        self.schedule_reconnect(s.clone(), gen, 0, Next::Soon);
-                    }
+        let mut tried_again = false;
+        loop {
+            let e = match self.open(&who, &account_name, &token).await {
+                Ok(conn) => {
+                    self.install(s.clone(), conn, Some(started.elapsed())).await;
+                    return Ok(());
                 }
-                Err(anyhow!(msg))
+                Err(e) => e,
+            };
+            let msg = describe(&e);
+            let gen = s.generation.load(Ordering::SeqCst);
+            match refusal(&e) {
+                Refusal::SignIn => {
+                    s.wanted.store(false, Ordering::SeqCst);
+                    logbus::warn("direct", format!("{who}: Steam refused the saved sign-in ({msg}); sign in again"));
+                    s.set_status("error", format!("Steam refused the saved sign-in ({msg}). Sign in again."));
+                }
+                Refusal::RateLimited => {
+                    logbus::warn("direct", format!("{who}: couldn't connect: {msg}"));
+                    s.set_status("reconnecting", format!("{msg}. IdleKit tries again later."));
+                    self.schedule_reconnect(s.clone(), gen, 0, Next::Later);
+                }
+                // Trouble on Steam's side often passes in seconds: one more
+                // try before anyone is told it failed.
+                Refusal::Trouble if !tried_again => {
+                    tried_again = true;
+                    let wait = ONE_MORE_TRY_AFTER;
+                    logbus::info("direct", format!("{who}: couldn't connect ({msg}); trying once more in {}", wait_words(wait.as_secs().max(1))));
+                    s.set_status("connecting", format!("{msg}. Trying once more…"));
+                    tokio::time::sleep(wait).await;
+                    if s.wanted.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    logbus::debug("direct", format!("{who}: the connection is no longer wanted; not trying again"));
+                    s.set_status("offline", "");
+                    return Err(anyhow!(msg));
+                }
+                Refusal::Trouble => {
+                    logbus::warn("direct", format!("{who}: couldn't connect, twice: {msg}"));
+                    s.set_status("error", msg.clone());
+                    self.schedule_reconnect(s.clone(), gen, 0, Next::Soon);
+                }
             }
+            return Err(anyhow!(msg));
         }
     }
 
@@ -641,7 +681,15 @@ impl CmManager {
                             }
                             s.set_status("blocked", "Paused: this account is playing a game elsewhere");
                         } else if was {
-                            logbus::info("direct", format!("{who}: the game elsewhere ended; idling goes on"));
+                            let idling = s.state.locked().games.len();
+                            logbus::info(
+                                "direct",
+                                if idling == 0 {
+                                    format!("{who}: the game elsewhere ended")
+                                } else {
+                                    format!("{who}: the game elsewhere ended; idling {idling} {} again", if idling == 1 { "game" } else { "games" })
+                                },
+                            );
                             s.set_status("online", "");
                             if let Err(e) = s.push_games().await {
                                 logbus::warn("direct", format!("{who}: {e}"));
@@ -1012,6 +1060,37 @@ mod tests {
         steam.forget(&saved);
         let e = cm.mint_web_token(SID, "someone", &saved).await.unwrap_err();
         assert_eq!((e.refusal, e.message.as_str()), (Refusal::SignIn, "Steam answered AccessDenied"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_connection_steam_turns_away_once_is_tried_again_before_anyone_is_told() {
+        // As on a real account with 2.8: ServiceUnavailable at the first try,
+        // taken at the next a few seconds later.
+        use super::super::standin::{saved_sign_in, Standin};
+        const SID: &str = "76561197960265731";
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let steam = Standin::start().await;
+        let path = file("busy");
+        save(&path, 0, &steam.address());
+        let cm = Arc::new(CmManager::new(Some(path.clone()), no_network()));
+        let saved = saved_sign_in(SID.parse().unwrap(), "busy");
+        secrets::set(&secrets::refresh_token_key(SID), &saved).unwrap();
+        cm.configure(SID, "someone", 1, "");
+        steam.busy(1);
+        cm.connect(SID).await.expect("connected at the second try");
+        assert!(cm.is_online(SID));
+        let tries: Vec<bool> = steam.sign_ons().iter().map(|s| s.accepted).collect();
+        assert_eq!(tries, [false, true]);
+
+        // Turned away twice: then the window is told, and the background tries take over.
+        cm.disconnect(SID).await;
+        steam.busy(2);
+        let e = cm.connect(SID).await.unwrap_err().to_string();
+        assert_eq!(e, "Steam answered ServiceUnavailable");
+        assert_eq!(steam.sign_ons().len(), 4);
+        cm.disconnect(SID).await;
+        secrets::delete(&secrets::refresh_token_key(SID));
         let _ = std::fs::remove_file(path);
     }
 

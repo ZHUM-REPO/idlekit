@@ -3,13 +3,14 @@
 //! the games list fallback, and another player's achievement unlock times.
 use crate::logbus;
 use crate::net::Logged;
-use super::webapi::{OwnedGame, UA_BROWSER};
+use super::webapi::OwnedGame;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use rand::Rng;
 use scraper::{ElementRef, Html};
 use serde::Serialize;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const DOMAINS: [&str; 4] = [
@@ -25,6 +26,9 @@ pub struct WebSession {
     pub client: reqwest::Client,
     /// Access token behind the cookie, when known (used for its expiry).
     pub access_token: String,
+    /// The cookies, for a test to give them to a stand-in server too.
+    #[cfg(test)]
+    jar: Arc<reqwest::cookie::Jar>,
 }
 
 /// Normalise a pasted cookie: accepts `steamLoginSecure=...`, the raw value,
@@ -63,6 +67,139 @@ const NETWORK_RETRIES: [u64; 2] = [3, 8];
 /// How Steam's market pages mark the queries they send (the order book, the
 /// search): IdleKit's go out the same way.
 const QUERY_HEADER: (&str, &str) = ("x-valve-request-type", "queryAction");
+
+/// The page whose script asks for the market's data and queries: what
+/// Chrome gives as their Referer.
+const MARKET_PAGE: &str = "https://steamcommunity.com/market/";
+
+/// What a request to Steam's community site is, for the headers Chrome
+/// sends with it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum How {
+    /// A page opened by itself: the badges, a market page.
+    Page,
+    /// Data a page's script asks for: an inventory, the wallet, listings.
+    Data,
+    /// One of the market's queries (`…?q=<which>&qp=<about what>`).
+    Query,
+}
+
+/// A request with the headers Chrome sends with that kind of request, on
+/// top of the ones it sends with all of them ([`super::webapi::browser_headers`]).
+fn shaped(request: reqwest::RequestBuilder, how: How) -> reqwest::RequestBuilder {
+    use reqwest::header::{ACCEPT, REFERER};
+    match how {
+        How::Page => request
+            .header(ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7")
+            .header("sec-fetch-dest", "document")
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-site", "none")
+            .header("sec-fetch-user", "?1")
+            .header("upgrade-insecure-requests", "1"),
+        How::Data | How::Query => {
+            let request = request
+                .header(ACCEPT, "*/*")
+                .header(REFERER, MARKET_PAGE)
+                .header("sec-fetch-dest", "empty")
+                .header("sec-fetch-mode", "cors")
+                .header("sec-fetch-site", "same-origin");
+            if how == How::Query {
+                request.header(QUERY_HEADER.0, QUERY_HEADER.1)
+            } else {
+                request.header("x-requested-with", "XMLHttpRequest")
+            }
+        }
+    }
+}
+
+/// The headers whose values say who answered and why; of the others only
+/// the names are written down.
+const TELLING_HEADERS: [&str; 14] = [
+    "server",
+    "retry-after",
+    "x-eresult",
+    "x-error_message",
+    "content-type",
+    "content-length",
+    "cache-control",
+    "age",
+    "via",
+    "x-cache",
+    "akamai-grn",
+    "x-akamai-request-id",
+    "x-request-id",
+    "location",
+];
+
+/// What an answer Steam refused with says about itself, for the log: the
+/// HTTP version, the values of [`TELLING_HEADERS`], the names of the other
+/// headers (a cookie by its name, never its value) and the start of the
+/// text, without its markup.
+async fn refusal(resp: reqwest::Response) -> String {
+    let version = format!("{:?}", resp.version());
+    let mut told = Vec::new();
+    let mut named = std::collections::BTreeSet::new();
+    for (name, value) in resp.headers() {
+        let name = name.as_str();
+        let value = value.to_str().unwrap_or("?");
+        if name == "set-cookie" {
+            let cookie = value.split('=').next().unwrap_or("").trim();
+            if !cookie.is_empty() {
+                named.insert(format!("set-cookie {cookie}"));
+            }
+        } else if TELLING_HEADERS.contains(&name) {
+            told.push(format!("{name}: {}", value.chars().take(100).collect::<String>()));
+        } else {
+            named.insert(name.to_string());
+        }
+    }
+    let text = tokio::time::timeout(Duration::from_secs(5), resp.text()).await.ok().and_then(Result::ok).unwrap_or_default();
+    let words = re!(r"\s+").replace_all(&re!(r"(?s)<(script|style)[^>]*>.*?</(script|style)>|<[^>]*>").replace_all(&text, " "), " ").trim().to_string();
+    let start: String = words.chars().take(120).collect();
+    let mut out = version;
+    if !told.is_empty() {
+        out.push_str(&format!("; {}", told.join("; ")));
+    }
+    if !named.is_empty() {
+        out.push_str(&format!("; other headers: {}", named.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    out.push_str(&match (text.len(), start.is_empty()) {
+        (0, _) => "; no text".to_string(),
+        (n, true) => format!("; {n} B of markup"),
+        (n, false) => format!("; {n} B: \"{start}{}\"", if words.chars().count() > 120 { "…" } else { "" }),
+    });
+    out
+}
+
+/// Which of the market's queries Steam was seen to answer without the
+/// account's sign-in while it refused them with it (`true`), or to refuse
+/// either way (`false`). Asked once per query and run; from then on a
+/// query Steam answers without the sign-in goes out without it.
+static WITHOUT_SIGN_IN: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+
+/// Which of the market's queries an address is: "Search", "Load"…
+fn query_name(url: &str) -> Option<String> {
+    reqwest::Url::parse(url).ok()?.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned())
+}
+
+/// A client like a session's, with no sign-in: only the language cookie.
+fn signed_out_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let jar = Arc::new(reqwest::cookie::Jar::default());
+        if let Ok(url) = "https://steamcommunity.com/".parse::<reqwest::Url>() {
+            jar.add_cookie_str("Steam_Language=english; Domain=steamcommunity.com; Path=/", &url);
+        }
+        reqwest::Client::builder()
+            .cookie_provider(jar)
+            .user_agent(super::webapi::ua_browser())
+            .default_headers(super::webapi::browser_headers())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_default()
+    })
+}
 
 /// An address on Steam's community site. A development build can be pointed
 /// at a local stand-in instead (`IDLEKIT_TEST_COMMUNITY`), for trying the
@@ -204,8 +341,9 @@ impl WebSession {
             jar.add_cookie_str(&format!("Steam_Language=english; Domain={domain}; Path=/"), &url);
         }
         let client = reqwest::Client::builder()
-            .cookie_provider(jar)
-            .user_agent(UA_BROWSER)
+            .cookie_provider(Arc::clone(&jar))
+            .user_agent(super::webapi::ua_browser())
+            .default_headers(super::webapi::browser_headers())
             // A connection that can't be opened fails in seconds, not at the end of the 30.
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
@@ -215,6 +353,8 @@ impl WebSession {
             session_id,
             client,
             access_token: access_token.to_string(),
+            #[cfg(test)]
+            jar,
         })
     }
 
@@ -222,36 +362,50 @@ impl WebSession {
         format!("https://steamcommunity.com/profiles/{}", self.steam_id)
     }
 
-    /// GET a page as text. Tries again when the connection fails on the way
-    /// (timed out, reset), and with growing pauses when Steam answers 429 or
-    /// a 5xx.
+    /// GET a page as text, as Chrome opens a page. Tries again when the
+    /// connection fails on the way (timed out, reset), and with growing
+    /// pauses when Steam answers 429 or a 5xx.
     pub async fn get_text(&self, url: &str) -> Result<String> {
-        self.fetch_text(url, true, false).await
+        self.fetch_text(url, true, How::Page).await
     }
 
-    /// GET a page as text, as [`get_text`](Self::get_text) does, except that
-    /// "too many requests" or a 5xx comes straight back, as [`SteamBusy`]:
-    /// for callers that pace many requests and wait in their own way.
-    pub async fn get_text_or_busy(&self, url: &str) -> Result<String> {
-        self.fetch_text(url, false, false).await
+    /// GET data a page's script asks for (an inventory, listings), the way
+    /// the script asks, with the same waits as [`get_text`](Self::get_text).
+    pub async fn get_data(&self, url: &str) -> Result<String> {
+        self.fetch_text(url, true, How::Data).await
+    }
+
+    /// GET data as [`get_data`](Self::get_data) does, except that "too many
+    /// requests" or a 5xx comes straight back, as [`SteamBusy`].
+    pub async fn get_data_or_busy(&self, url: &str) -> Result<String> {
+        self.fetch_text(url, false, How::Data).await
     }
 
     /// GET one of the market's queries (`…?q=<which>&qp=<about what>`), marked
     /// the way Steam's own market pages mark theirs. "Too many requests" or
     /// a 5xx comes straight back, as [`SteamBusy`].
+    ///
+    /// The first time Steam refuses a query with "too many requests" in a
+    /// run, it is asked once more without the account's sign-in, as a
+    /// visitor's browser would ask, and the log says how Steam answered. When
+    /// that answer comes, it is used, and that query goes out without the
+    /// sign-in from then on: what the market's queries ask about (items,
+    /// listings, prices) is the same for everyone.
     pub async fn get_query_or_busy(&self, url: &str) -> Result<String> {
-        self.fetch_text(url, false, true).await
+        self.fetch_text(url, false, How::Query).await
     }
 
-    async fn fetch_text(&self, url: &str, wait_when_busy: bool, query: bool) -> Result<String> {
+    async fn fetch_text(&self, url: &str, wait_when_busy: bool, how: How) -> Result<String> {
         // The address as it may be written down: no query, no profile name.
         let place = reqwest::Url::parse(url).map(|u| crate::net::place(&u)).unwrap_or_else(|_| "a Steam page".into());
+        let name = if how == How::Query { query_name(url) } else { None };
         let mut delay = 4u64;
         let mut busy = 0;
         let mut dropped = 0;
         loop {
-            let request = self.client.get(url);
-            let request = if query { request.header(QUERY_HEADER.0, QUERY_HEADER.1) } else { request };
+            let signed_out = name.as_ref().is_some_and(|n| WITHOUT_SIGN_IN.lock().map(|m| m.get(n) == Some(&true)).unwrap_or(false));
+            let client = if signed_out { signed_out_client() } else { &self.client };
+            let request = shaped(client.get(url), how);
             let resp = match request.logged().await {
                 Ok(resp) => resp,
                 Err(e) if dropped < NETWORK_RETRIES.len() && worth_another_try(&e) => {
@@ -274,8 +428,17 @@ impl WebSession {
             };
             let status = resp.status();
             if status.as_u16() == 429 || status.is_server_error() {
+                let code = status.as_u16();
+                logbus::info("net", format!("{place}: Steam answered HTTP {code}{}: {}", if signed_out { " without the sign-in" } else { "" }, refusal(resp).await));
+                if code == 429 && !signed_out {
+                    if let Some(name) = &name {
+                        if let Some(text) = self.try_without_sign_in(url, name, &place).await {
+                            return Ok(text);
+                        }
+                    }
+                }
                 if !wait_when_busy {
-                    return Err(SteamBusy(status.as_u16()).into());
+                    return Err(SteamBusy(code).into());
                 }
                 if busy == 3 {
                     logbus::warn("net", format!("{place}: Steam still answers HTTP {} after 3 pauses; giving up", status.as_u16()));
@@ -291,6 +454,7 @@ impl WebSession {
                 continue;
             }
             if !status.is_success() {
+                logbus::debug("net", format!("{place}: Steam answered HTTP {}: {}", status.as_u16(), refusal(resp).await));
                 return Err(anyhow!("HTTP {status}")).with_context(|| format!("GET {place}"));
             }
             match resp.text().await {
@@ -310,6 +474,43 @@ impl WebSession {
         }
     }
 
+    /// The first time in a run that Steam refuses one of the market's queries
+    /// with "too many requests": the same query once more without the
+    /// account's sign-in. The answer's text when Steam gave one, remembering
+    /// that this query goes without the sign-in from now on.
+    async fn try_without_sign_in(&self, url: &str, name: &str, place: &str) -> Option<String> {
+        {
+            let mut asked = WITHOUT_SIGN_IN.lock().ok()?;
+            if asked.contains_key(name) {
+                return None;
+            }
+            // Asked once, whatever comes of it.
+            asked.insert(name.to_string(), false);
+        }
+        logbus::info("net", format!("{place}: asking Steam's {name} query once more without this account's sign-in, to see whether it is the sign-in Steam refuses"));
+        let resp = match shaped(signed_out_client().get(url), How::Query).logged().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                logbus::info("net", format!("{place}: no answer without the sign-in either ({})", crate::net::reason(&e)));
+                return None;
+            }
+        };
+        let status = resp.status().as_u16();
+        if status != 200 {
+            logbus::info("net", format!("{place}: Steam refuses it without the sign-in too, HTTP {status}: {}", refusal(resp).await));
+            return None;
+        }
+        let text = resp.text().await.ok()?;
+        if let Ok(mut asked) = WITHOUT_SIGN_IN.lock() {
+            asked.insert(name.to_string(), true);
+        }
+        logbus::warn(
+            "net",
+            format!("{place}: Steam answers the {name} query without this account's sign-in (HTTP 200) and refuses it with the sign-in (HTTP 429); {name} queries go out without the sign-in from now on"),
+        );
+        Some(text)
+    }
+
     /// POSTs a form the way Steam's own pages do, with the page it would come
     /// from as the Referer, and gives back the status and the answer's text.
     /// Never sent twice by itself: buying, selling and trading must not
@@ -322,6 +523,10 @@ impl WebSession {
             .post(url)
             .header("Referer", referer)
             .header("Origin", "https://steamcommunity.com")
+            .header(reqwest::header::ACCEPT, "*/*")
+            .header("sec-fetch-dest", "empty")
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-site", "same-origin")
             .form(form)
             .logged()
             .await
@@ -329,9 +534,11 @@ impl WebSession {
             .with_context(|| format!("POST {place}"))?;
         let status = resp.status().as_u16();
         if status == 429 {
+            logbus::info("net", format!("{place}: Steam answered HTTP 429: {}", refusal(resp).await));
             return Err(SteamBusy(status).into());
         }
         if status == 401 || status == 403 {
+            logbus::info("net", format!("{place}: Steam answered HTTP {status}: {}", refusal(resp).await));
             return Err(SessionEnded.into());
         }
         let text = resp.text().await.map_err(|e| anyhow::Error::new(e.without_url())).with_context(|| format!("POST {place}"))?;
@@ -925,6 +1132,99 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(ws.get_text(&format!("http://{addr}/badges/")).await.unwrap(), "page");
         assert!(started.elapsed() >= Duration::from_secs(NETWORK_RETRIES[0]), "asked again after a pause");
+    }
+
+    /// A stand-in for Steam's community site that refuses the market's
+    /// queries sent with a sign-in, answers those sent without one (except
+    /// `q=Refused`, refused either way), and writes down how each request
+    /// came: (path and query, signed in, the headers asked about).
+    async fn edge() -> (std::net::SocketAddr, Arc<Mutex<Vec<(String, bool, String)>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1024];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match socket.read(&mut byte).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&byte[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                let target = head.split(' ').nth(1).unwrap_or("").to_string();
+                let lower = head.to_ascii_lowercase();
+                let header = |name: &str| lower.lines().find_map(|l| l.strip_prefix(&format!("{name}: "))).unwrap_or("-").to_string();
+                let signed_in = lower.contains("steamloginsecure=");
+                let asked = ["sec-fetch-mode", "referer", "x-valve-request-type", "x-requested-with"].iter().map(|h| header(h)).collect::<Vec<_>>().join(" | ");
+                let user_agent = header("user-agent");
+                log.lock().unwrap().push((target.clone(), signed_in, format!("{asked} | {}", user_agent.contains("chrome/"))));
+                let refused = target.contains("q=Refused") || (target.contains("q=") && signed_in) || target.contains("/billing");
+                let answer: &[u8] = if refused {
+                    b"HTTP/1.1 429 Too Many Requests\r\nServer: TestEdge\r\nSet-Cookie: edgeid=s3cr3tvalue; Path=/\r\nX-Other: 1\r\nContent-Length: 52\r\nConnection: close\r\n\r\n<html><body><h1>Too Many Requests</h1></body></html>"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nanswer"
+                };
+                let _ = socket.write_all(answer).await;
+            }
+        });
+        (addr, seen)
+    }
+
+    #[tokio::test]
+    async fn requests_go_out_as_chrome_sends_them() {
+        let (addr, seen) = edge().await;
+        let ws = WebSession::from_access_token("76561197960265729", "x.y.z").unwrap();
+        assert_eq!(ws.get_text(&format!("http://{addr}/badges/")).await.unwrap(), "answer");
+        assert_eq!(ws.get_data(&format!("http://{addr}/inventory/")).await.unwrap(), "answer");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].2, "navigate | - | - | - | true", "a page as Chrome opens one");
+        assert_eq!(seen[1].2, "cors | https://steamcommunity.com/market/ | - | xmlhttprequest | true", "data as a page's script asks for it");
+    }
+
+    #[tokio::test]
+    async fn a_query_refused_with_the_sign_in_is_asked_once_without_it() {
+        let (addr, seen) = edge().await;
+        let ws = WebSession::from_access_token("76561197960265729", "x.y.z").unwrap();
+        ws.jar.add_cookie_str("steamLoginSecure=76561197960265729%7C%7Cx.y.z; Path=/", &format!("http://{addr}/").parse().unwrap());
+        let query = format!("http://{addr}/market/actions?q=ProbeSearch&qp=%5B%5D");
+
+        // Refused with the sign-in, answered without it: the answer is used.
+        assert_eq!(ws.get_query_or_busy(&query).await.unwrap(), "answer");
+        // And from then on the query goes without the sign-in, straight away.
+        assert_eq!(ws.get_query_or_busy(&query).await.unwrap(), "answer");
+        let asked: Vec<bool> = seen.lock().unwrap().iter().map(|(_, signed_in, _)| *signed_in).collect();
+        assert_eq!(asked, [true, false, false]);
+        let first = seen.lock().unwrap()[0].2.clone();
+        assert_eq!(first, "cors | https://steamcommunity.com/market/ | queryaction | - | true", "marked as the market's own queries are");
+
+        // Refused either way: asked without the sign-in once, never again.
+        let refused = format!("http://{addr}/market/actions?q=Refused&qp=%5B%5D");
+        for _ in 0..2 {
+            let e = ws.get_query_or_busy(&refused).await.unwrap_err();
+            assert_eq!(steam_busy(&e), Some(429));
+        }
+        let refused_asks: Vec<bool> = seen.lock().unwrap().iter().filter(|(t, ..)| t.contains("q=Refused")).map(|(_, s, _)| *s).collect();
+        assert_eq!(refused_asks, [true, false, true]);
+
+        // Data is never asked without the sign-in.
+        let e = ws.get_data_or_busy(&format!("http://{addr}/billing")).await.unwrap_err();
+        assert_eq!(steam_busy(&e), Some(429));
+        assert_eq!(seen.lock().unwrap().iter().filter(|(t, ..)| t == "/billing").count(), 1);
+
+        // What the refusals said is in the log, a cookie by its name only.
+        let lines: Vec<String> = logbus::recent().iter().filter(|l| l.scope == "net").map(|l| l.message.clone()).collect();
+        let refusal = lines.iter().find(|m| m.contains("/market/actions?…: Steam answered HTTP 429:")).unwrap_or_else(|| panic!("the refusal's details: {lines:#?}"));
+        assert!(refusal.contains("HTTP/1.1; server: TestEdge"), "{refusal}");
+        assert!(refusal.contains("set-cookie edgeid") && refusal.contains("x-other"), "{refusal}");
+        assert!(!refusal.contains("s3cr3tvalue"), "{refusal}");
+        assert!(refusal.ends_with("52 B: \"Too Many Requests\""), "{refusal}");
+        assert!(lines.iter().any(|m| m.contains("Steam answers the ProbeSearch query without this account's sign-in")));
+        assert!(lines.iter().any(|m| m.contains("Steam refuses it without the sign-in too, HTTP 429")));
     }
 
     #[test]

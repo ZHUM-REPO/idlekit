@@ -113,7 +113,7 @@ export function Sidebar() {
   );
 
   return (
-    <nav className="flex w-[212px] flex-none flex-col border-r border-line bg-panel px-3 pb-3">
+    <nav className="flex w-[212px] flex-none select-none flex-col border-r border-line bg-panel px-3 pb-3">
       {/* The left end of the window's bar: the window can be moved by it. */}
       <div {...dragRegion} className="-mx-3 mb-2 flex h-[58px] flex-none items-center gap-2.5 px-[18px]">
         <Logo />
@@ -309,7 +309,7 @@ export function TopBar() {
   return (
     // Also the window's title bar: its empty parts move the window, and the
     // window's buttons sit at its right end.
-    <header {...dragRegion} className="flex h-[58px] flex-none items-center gap-4 border-b border-line bg-bg pl-5">
+    <header {...dragRegion} className="flex h-[58px] flex-none select-none items-center gap-4 border-b border-line bg-bg pl-5">
       <AccountSwitcher />
       {active && (
         <div className="ml-auto flex items-center gap-1">

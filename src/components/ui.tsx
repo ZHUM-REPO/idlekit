@@ -278,6 +278,10 @@ export function Modal({
   width?: number;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  // Closed by a click on the backdrop: pressed and let go there, in one
+  // place. A drag that starts on the backdrop neither closes the dialog nor
+  // selects the text behind it.
+  const pressedAt = useRef<{ x: number; y: number } | null>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", onKey);
@@ -287,7 +291,15 @@ export function Modal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6"
-      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+      onMouseDown={(e) => {
+        pressedAt.current = e.target === e.currentTarget ? { x: e.clientX, y: e.clientY } : null;
+        if (pressedAt.current) e.preventDefault();
+      }}
+      onClick={(e) => {
+        const at = pressedAt.current;
+        pressedAt.current = null;
+        if (at && e.target === e.currentTarget && Math.hypot(e.clientX - at.x, e.clientY - at.y) < 5) onClose();
+      }}
     >
       <div
         ref={ref}
@@ -332,7 +344,8 @@ export function Callout({ tone = "neutral", children }: { tone?: Tone; children:
 export function PageHeader({ title, sub, actions }: { title: string; sub?: ReactNode; actions?: ReactNode }) {
   return (
     <div className="flex flex-wrap items-end justify-between gap-4 pb-5">
-      <div className="min-w-0">
+      {/* A page's own title and what it is for: the frame, not content to copy. */}
+      <div className="min-w-0 select-none">
         <h1 className="heading text-[28px] font-semibold leading-none">{title}</h1>
         {sub && <div className="mt-2 max-w-[72ch] text-balance text-muted">{sub}</div>}
       </div>

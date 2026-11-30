@@ -341,7 +341,7 @@ export function createMock() {
     { ts: now - 3 * 3600_000 + 2000, level: "info", scope: "direct", message: `${ALT} connected to Steam` },
     { ts: now - 3 * 3600_000 + 5000, level: "info", scope: "idle", message: "2 game(s) idling (auto)" },
     { ts: now - 2 * 3600_000, level: "info", scope: "farming", message: "Phase 1: building playtime on 3 game(s) under 2h" },
-    { ts: now - 95 * 60_000, level: "info", scope: "farming", message: "Valheim: 1 card(s) dropped" },
+    { ts: now - 95 * 60_000, level: "info", scope: "farming", message: "Valheim: 1 card dropped" },
     { ts: now - 61 * 60_000, level: "warn", scope: "farming", message: "Drop check failed for 892970: HTTP 429 from steamcommunity.com" },
     { ts: now - 40 * 60_000, level: "info", scope: "unlocker", message: 'Slay the Spire: unlocked "Night shift"' },
     { ts: now - 24 * 60_000, level: "info", scope: "farming", message: "Baldur's Gate 3: all card drops received" },
@@ -462,6 +462,7 @@ export function createMock() {
         autostart,
       },
       update: { ...update },
+      achievementCounts: {},
     }),
     // ?accounts=slowfirst: the first answer is held back, so a later ask is answered before it.
     get_accounts: async () => {
@@ -666,8 +667,10 @@ export function createMock() {
       pushIdle(steamId);
       return [{ appid, ok: true, error: null }];
     },
+    // ?badges=none: the badge pages show no game with card drops left.
     farm_scan: async ({ steamId }) => {
       await delay(800);
+      if (params.get("badges") === "none") return [];
       return farm[steamId]?.games ?? farm[ME].games;
     },
     farm_start: ({ steamId }) => {
@@ -709,8 +712,10 @@ export function createMock() {
       unlock[steamId] = { ...unlock[steamId], running: false, phase: "stopped" };
       emit("unlock://status", unlock[steamId]);
     },
+    // ?inventory=none: an inventory with nothing in it.
     market_inventory: async () => {
       await delay(500);
+      if (params.get("inventory") === "none") return [];
       // A new copy each time, as from the app.
       return structuredClone(inventory);
     },

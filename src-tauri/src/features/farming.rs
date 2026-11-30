@@ -253,12 +253,50 @@ impl Setbacks {
 /// The line a run that ran out of games ends with, and whether it is a
 /// warning: games given up on are named, so "finished" never hides them.
 pub fn finish_message(games: &[FarmGame], setbacks: &Setbacks, cards: u32) -> (String, bool) {
-    let done = format!("Finished — {cards} card(s) dropped this run");
+    let done = format!("Finished — {} dropped this run", cards_word(cards));
     let names = setbacks.given_up(games);
     if names.is_empty() {
         return (done, false);
     }
     (format!("{done}, but {} couldn't be farmed (the list says why)", join_names(&names)), true)
+}
+
+/// "1 card", "4 cards".
+fn cards_word(n: u32) -> String {
+    if n == 1 { "1 card".into() } else { format!("{n} cards") }
+}
+
+/// What a badge check found, in a line: the games with card drops left and
+/// how many drops, the ones set aside, or that there are none.
+pub fn found(games: &[FarmGame]) -> String {
+    let farmable: Vec<&FarmGame> = games.iter().filter(|g| g.status != "skipped").collect();
+    let drops: u32 = farmable.iter().map(|g| g.drops_remaining).sum();
+    let skipped = games.len() - farmable.len();
+    let mut line = match farmable.len() {
+        0 => "no game with card drops left".to_string(),
+        1 => format!("1 game with {} left", drops_word(drops)),
+        n => format!("{n} games with {} left", drops_word(drops)),
+    };
+    if skipped > 0 {
+        line.push_str(&format!(", {skipped} more set aside (blacklisted, not in the whitelist or maybe refundable)"));
+    }
+    line
+}
+
+fn drops_word(n: u32) -> String {
+    if n == 1 { "1 card drop".into() } else { format!("{n} card drops") }
+}
+
+/// Why a run has nothing to do from the start: no game with card drops left,
+/// or every one of them set aside. `None` when there is something to farm.
+pub fn nothing_to_farm(games: &[FarmGame]) -> Option<&'static str> {
+    if games.iter().any(|g| g.status != "skipped" && g.drops_remaining > 0) {
+        None
+    } else if games.is_empty() {
+        Some("Nothing to farm — no game has card drops left")
+    } else {
+        Some("Nothing to farm — every game with card drops left is set aside (the list says why)")
+    }
 }
 
 /// "A", "A and B", or "A, B and 3 more".
@@ -309,14 +347,16 @@ impl FarmingManager {
         } else {
             vec![]
         };
-        Ok(plan(
+        let games = plan(
             badges,
             &account.farm_blacklist,
             &account.farm_whitelist,
             &licenses,
             &settings,
             chrono::Local::now().date_naive(),
-        ))
+        );
+        logbus::info("farming", format!("{}: badge pages read: {}", logbus::label(steam_id), found(&games)));
+        Ok(games)
     }
 
     pub fn start(&self, app: App, steam_id: String) -> Result<()> {
@@ -406,6 +446,10 @@ enum Ended {
 async fn run(app: &App, steam_id: &str, token: &CancellationToken, st: &mut FarmStatus) -> Result<Ended> {
     let settings = app.settings().farming;
     st.games = FarmingManager::scan(app, steam_id).await?;
+    if let Some(why) = nothing_to_farm(&st.games) {
+        st.message = why.into();
+        return Ok(Ended::Finished { warn: false });
+    }
     let mut last_full_scan = Instant::now();
     let mut web_failures = 0u32;
     let mut setbacks = Setbacks::default();
@@ -586,7 +630,7 @@ async fn run(app: &App, steam_id: &str, token: &CancellationToken, st: &mut Farm
                             if card.drops_remaining < g.drops_remaining {
                                 let got = g.drops_remaining - card.drops_remaining;
                                 st.cards_farmed += got;
-                                logbus::info("farming", format!("{}: {got} card(s) dropped", g.name));
+                                logbus::info("farming", format!("{}: {} dropped", g.name, cards_word(got)));
                             }
                             g.drops_remaining = card.drops_remaining;
                             if card.playtime_hours > 0.0 {
@@ -830,7 +874,26 @@ mod tests {
         // Started the second time: no setback is left over.
         setbacks.started(&mut games[1]);
         assert!(games[1].note.is_empty());
-        assert_eq!(finish_message(&games, &setbacks, 4), ("Finished — 4 card(s) dropped this run".into(), false));
+        assert_eq!(finish_message(&games, &setbacks, 4), ("Finished — 4 cards dropped this run".into(), false));
+        assert_eq!(finish_message(&games, &setbacks, 1).0, "Finished — 1 card dropped this run");
+    }
+
+    #[test]
+    fn a_badge_check_says_what_it_found_and_a_run_with_nothing_to_farm_says_so() {
+        let (_, mut games) = three_games();
+        assert_eq!(nothing_to_farm(&[]), Some("Nothing to farm — no game has card drops left"));
+        assert_eq!(found(&[]), "no game with card drops left");
+        assert_eq!(nothing_to_farm(&games), None);
+        let drops: u32 = games.iter().map(|g| g.drops_remaining).sum();
+        assert_eq!(found(&games), format!("3 games with {drops} card drops left"));
+        for g in &mut games {
+            g.status = "skipped".into();
+        }
+        assert_eq!(nothing_to_farm(&games), Some("Nothing to farm — every game with card drops left is set aside (the list says why)"));
+        assert_eq!(found(&games), "no game with card drops left, 3 more set aside (blacklisted, not in the whitelist or maybe refundable)");
+        games[0].status = "queued".into();
+        games[0].drops_remaining = 1;
+        assert_eq!(found(&games[..1]), "1 game with 1 card drop left");
     }
 
     #[test]
@@ -852,7 +915,7 @@ mod tests {
         assert_eq!(setbacks.nothing_started(&games), None, "the others were farmed");
         let (line, warn) = finish_message(&games, &setbacks, 3);
         assert!(warn);
-        assert_eq!(line, "Finished — 3 card(s) dropped this run, but Game 2 couldn't be farmed (the list says why)");
+        assert_eq!(line, "Finished — 3 cards dropped this run, but Game 2 couldn't be farmed (the list says why)");
     }
 
     #[test]

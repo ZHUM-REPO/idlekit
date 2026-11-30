@@ -387,6 +387,8 @@ export interface Bootstrap {
   logFile: string | null;
   desktop: DesktopInfo;
   update: UpdateState;
+  /** Achievements per game (by app id), for the games opened in the Achievement Manager so far. */
+  achievementCounts: Record<number, number>;
   /** The number of the moment this was read: events numbered up to it are in here already. */
   seq?: number;
 }

@@ -43,6 +43,8 @@ export function IdlingPage() {
   const unseen = idle.length - sorted.length;
   const total = sorted.reduce((sum, g) => sum + (now - g.startedAt), 0);
   const autoIdleShown = account.autoIdle.filter((appid) => !hiding.hides(appid));
+  // Every game on the list idles already: starting it again would do nothing.
+  const autoIdleRunning = account.autoIdle.length > 0 && account.autoIdle.every((appid) => idle.some((g) => g.appid === appid));
 
   return (
     <div className="pb-10">
@@ -57,7 +59,8 @@ export function IdlingPage() {
           <>
             <Button
               icon={<Play size={15} />}
-              disabled={account.autoIdle.length === 0}
+              disabled={account.autoIdle.length === 0 || autoIdleRunning}
+              title={autoIdleRunning ? "Every game on the auto-idle list is idling" : undefined}
               busy={busy === "auto"}
               onClick={async () => {
                 setBusy("auto");

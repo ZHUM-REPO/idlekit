@@ -151,7 +151,7 @@ pub fn parse_facets(text_: &str) -> Result<Vec<Facet>> {
 }
 
 pub async fn facets(ws: &WebSession) -> Result<Vec<Facet>> {
-    let text = ws.get_text(&community_url(&format!("/market/appfacets/{APP}"))).await?;
+    let text = ws.get_data(&community_url(&format!("/market/appfacets/{APP}"))).await?;
     parse_facets(&text)
 }
 
@@ -368,7 +368,7 @@ pub fn parse_suggestions(text_: &str) -> Vec<Suggestion> {
 /// What Steam's search box offers for a few typed letters.
 pub async fn suggestions(ws: &WebSession, typed: &str) -> Result<Vec<Suggestion>> {
     let url = community_url(&format!("/market/searchsuggestionsresults?q={}&appid={APP}", urlencoding::encode(typed.trim())));
-    Ok(parse_suggestions(&ws.get_text_or_busy(&url).await?))
+    Ok(parse_suggestions(&ws.get_data_or_busy(&url).await?))
 }
 
 // -------------------------------------------------------------- listings ---
@@ -847,7 +847,7 @@ pub fn parse_buyer(text_: &str) -> Result<Buyer> {
 }
 
 pub async fn buyer(ws: &WebSession) -> Result<Buyer> {
-    let text = ws.get_text(&community_url("/market/userbillinginfo")).await?;
+    let text = ws.get_data_or_busy(&community_url("/market/userbillinginfo")).await?;
     parse_buyer(&text)
 }
 
@@ -1031,7 +1031,7 @@ pub fn parse_order_status(text_: &str) -> Result<OrderStatus> {
 
 pub async fn buy_order_status(ws: &WebSession, order_id: &str) -> Result<OrderStatus> {
     let url = community_url(&format!("/market/getbuyorderstatus/?sessionid={}&buy_orderid={}", ws.session_id, urlencoding::encode(order_id)));
-    parse_order_status(&ws.get_text_or_busy(&url).await?)
+    parse_order_status(&ws.get_data_or_busy(&url).await?)
 }
 
 pub async fn cancel_buy_order(ws: &WebSession, order_id: &str) -> Result<()> {
@@ -1201,7 +1201,7 @@ pub async fn mine(ws: &WebSession) -> Result<Mine> {
         if page > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         }
-        let text = ws.get_text(&community_url(&format!("/market/mylistings?norender=1&start={start}&count={MINE_PAGE}"))).await?;
+        let text = ws.get_data(&community_url(&format!("/market/mylistings?norender=1&start={start}&count={MINE_PAGE}"))).await?;
         let MinePage { mine, sent, total } = parse_mine(&text)?;
         all.add(mine);
         start += sent;
@@ -1347,7 +1347,7 @@ async fn inventory_of(ws: &WebSession, steam_id: &str, context: &str) -> (Vec<Cs
             if let Some(s) = &start {
                 url.push_str(&format!("&start_assetid={s}"));
             }
-            let text = ws.get_text(&url).await?;
+            let text = ws.get_data(&url).await?;
             let v: Value = serde_json::from_str(&text).context("inventory JSON")?;
             if v.is_null() {
                 // Nothing in this inventory, or one that can't be seen.

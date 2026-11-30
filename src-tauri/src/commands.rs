@@ -49,7 +49,7 @@ pub struct AccountView {
     pub has_token: bool,
     pub has_cookie: bool,
     pub local_active: bool,
-    /// Steam refused the saved sign-in during this run: signing in again is the only way back.
+    /// Steam refused the saved sign-in (in this run or an earlier one): signing in again is the only way back.
     pub sign_in_refused: bool,
 }
 
@@ -72,6 +72,9 @@ pub struct Bootstrap {
     pub log_file: Option<String>,
     pub desktop: DesktopInfo,
     pub update: UpdateState,
+    /// Achievements per game, for the games opened in the Achievement
+    /// Manager so far: the unlock queue isn't offered for one with none.
+    pub achievement_counts: HashMap<u32, u32>,
     /// The number of the moment this was read (see `logbus::emit`): events
     /// numbered up to it are already in here.
     pub seq: u64,
@@ -112,6 +115,7 @@ pub async fn get_bootstrap(app: State<'_, App>, handle: AppHandle) -> CmdResult<
         log_file: logbus::file_path().map(|p| p.display().to_string()),
         desktop: desktop::info(&handle),
         update: updates::snapshot(&app, &handle),
+        achievement_counts: app.achievement_counts(),
         seq,
     })
 }
@@ -698,20 +702,32 @@ pub async fn ach_open(app: State<'_, App>, steam_id: String, appid: u32) -> CmdR
             let data = helper.request("achievements", Value::Null, Duration::from_secs(40)).await?;
             anyhow::Ok((helper, data))
         };
-        let (from_steam, percents) = tokio::join!(from_steam, app.achievement_percents(appid));
+        let lang = app.settings().language;
+        let schema = app.steam_path().ok().and_then(|p| schema::load(&p, appid, &lang).ok());
+        // Unlock rates only for a game that may have achievements: Steam
+        // answers 403 for one without, every time.
+        let no_achievements = app.achievement_count(appid) == Some(0) || schema.as_ref().is_some_and(|s| s.achievements.is_empty());
+        let rates = async {
+            if no_achievements {
+                logbus::debug("achievements", format!("App {appid}: no achievements, so no unlock rates asked for"));
+                std::sync::Arc::new(HashMap::new())
+            } else {
+                app.achievement_percents(appid).await
+            }
+        };
+        let (from_steam, percents) = tokio::join!(from_steam, rates);
         let (helper, data) = match from_steam {
             Ok(read) => read,
             // A game without achievements or stats: a plain fact to show, and
             // nothing to keep the game running in Steam for.
             Err(e) if nothing_to_read(&e) => {
                 logbus::info("achievements", format!("App {appid}: Steam has no achievements or stats for it"));
+                app.note_achievement_count(appid, 0);
                 app.close_achievements(appid).await;
                 return anyhow::Ok(AchView { appid, achievements: Vec::new(), stats: Vec::new(), schema_found: false, warning: None });
             }
             Err(e) => return Err(e),
         };
-        let lang = app.settings().language;
-        let schema = app.steam_path().ok().and_then(|p| schema::load(&p, appid, &lang).ok());
         // The names are looked up where they lie in the schema, and the helper's
         // answer is read where it lies: neither is copied first.
         let by_name: HashMap<&str, &schema::SchemaAchievement> = schema
@@ -774,6 +790,11 @@ pub async fn ach_open(app: State<'_, App>, steam_id: String, appid: u32) -> CmdR
             }
         }
         let still_loading = achievements.is_empty() && schema.as_ref().is_some_and(|s| !s.achievements.is_empty());
+        // Known only when Steam listed them, or when its stats file for the
+        // game says how many there are and they are all in.
+        if !achievements.is_empty() || (schema.is_some() && !still_loading) {
+            app.note_achievement_count(appid, achievements.len() as u32);
+        }
         let warning = if schema.is_none() {
             Some("Steam's local stats file for this game wasn't found, so protected flags and stats can't be shown.".to_string())
         } else if still_loading {

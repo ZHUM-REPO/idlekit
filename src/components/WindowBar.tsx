@@ -80,8 +80,9 @@ function ControlButton({
 export function WindowControls({ className }: { className?: string }) {
   const maximized = useMaximized();
   if (!inTauri) return null;
-  const press = (action: "minimize" | "maximize" | "close") => () => {
-    logLine("info", "action", `Window button: ${action}`);
+  // Written down as the button reads: the middle one restores a maximized window.
+  const press = (action: "minimize" | "maximize" | "close", said: string = action) => () => {
+    logLine("info", "action", `Window button: ${said}`);
     void api.windowControl(action).catch(() => {});
   };
   return (
@@ -89,7 +90,7 @@ export function WindowControls({ className }: { className?: string }) {
       <ControlButton label="Minimize" onClick={press("minimize")}>
         <path d="M0.5 5.5h9" />
       </ControlButton>
-      <ControlButton label={maximized ? "Restore" : "Maximize"} onClick={press("maximize")}>
+      <ControlButton label={maximized ? "Restore" : "Maximize"} onClick={press("maximize", maximized ? "restore" : "maximize")}>
         {maximized ? (
           <>
             <rect x="0.5" y="2.5" width="7" height="7" />

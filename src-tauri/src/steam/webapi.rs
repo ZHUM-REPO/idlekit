@@ -15,7 +15,53 @@ use steam_vent_proto_steam::steammessages_auth_steamclient::{
 pub const API: &str = "https://api.steampowered.com";
 /// Steam's own client user agent; Steam ties token audiences to the platform.
 pub const UA_STEAM_CLIENT: &str = "Mozilla/5.0 (Windows; U; Windows NT 10.0; en-US; Valve Steam Client/default/1665786434; ) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/85.0.4183.121 Safari/537.36";
-pub const UA_BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+
+/// The Chrome version IdleKit's web requests say they come from when the
+/// web view's can't be had: the stable one as of November 2026.
+pub const BROWSER_MAJOR: u32 = 157;
+
+static BROWSER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Takes the Chrome version from the web view's ("142.0.3595.76" on Windows,
+/// where WebView2 and Chrome share their numbers), so the requests say
+/// they come from a Chrome as new as the PC's. Set once, before the first
+/// request; a version that isn't Chromium's (WebKitGTK's "2.48.1") is
+/// passed over. Gives back the version that is used.
+pub fn use_browser_version(webview: &str) -> u32 {
+    if let Some(major) = chrome_major(webview) {
+        let _ = BROWSER.set(major);
+    }
+    browser_major()
+}
+
+/// Chrome's major version in a web view's version, when it is Chromium's.
+fn chrome_major(webview: &str) -> Option<u32> {
+    webview.split('.').next().and_then(|m| m.trim().parse::<u32>().ok()).filter(|m| (100..1000).contains(m))
+}
+
+pub fn browser_major() -> u32 {
+    BROWSER.get().copied().unwrap_or(BROWSER_MAJOR)
+}
+
+/// The user agent of Chrome on Windows, at [`browser_major`].
+pub fn ua_browser() -> String {
+    format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{}.0.0.0 Safari/537.36", browser_major())
+}
+
+/// The headers Chrome sends with every request besides its user agent: the
+/// brands behind it and the language wanted.
+pub fn browser_headers() -> reqwest::header::HeaderMap {
+    use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_LANGUAGE};
+    let major = browser_major();
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
+    if let Ok(brands) = HeaderValue::from_str(&format!("\"Google Chrome\";v=\"{major}\", \"Chromium\";v=\"{major}\", \"Not_A Brand\";v=\"24\"")) {
+        headers.insert("sec-ch-ua", brands);
+    }
+    headers.insert("sec-ch-ua-mobile", HeaderValue::from_static("?0"));
+    headers.insert("sec-ch-ua-platform", HeaderValue::from_static("\"Windows\""));
+    headers
+}
 
 #[derive(Debug)]
 pub struct SteamApiError {
@@ -62,7 +108,7 @@ pub fn eresult_name(e: i32) -> &'static str {
 
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent(UA_BROWSER)
+        .user_agent(ua_browser())
         // A connection that can't be opened fails in seconds, not at the end of the 30.
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
@@ -318,4 +364,19 @@ pub async fn global_achievement_percentages(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn chrome_version_from_the_web_view() {
+        assert_eq!(super::chrome_major("142.0.3595.76"), Some(142), "WebView2's numbers are Chrome's");
+        assert_eq!(super::chrome_major("2.48.1"), None, "WebKitGTK's are not");
+        assert_eq!(super::chrome_major("20621.1.15.11.10"), None, "nor Safari's");
+        assert_eq!(super::chrome_major("unknown"), None);
+        let ua = super::ua_browser();
+        assert!(ua.starts_with("Mozilla/5.0 (Windows NT 10.0; Win64; x64)") && ua.contains(&format!("Chrome/{}.0.0.0 ", super::browser_major())), "{ua}");
+        let brands = super::browser_headers();
+        assert!(brands["sec-ch-ua"].to_str().unwrap().contains(&format!("\"Google Chrome\";v=\"{}\"", super::browser_major())));
+    }
 }

@@ -64,9 +64,20 @@ export function LogsPage() {
     return visible.filter((l) => {
       if (level === "problems" && l.level !== "warn" && l.level !== "error") return false;
       if (level === "all" && l.level === "debug") return false;
-      return !q || l.message.toLowerCase().includes(q) || l.scope.includes(q);
+      // The time as the row shows it, and the level, count as much as the words.
+      return !q || l.message.toLowerCase().includes(q) || l.scope.includes(q) || l.level === q || timeOfDay(l.ts).toLowerCase().includes(q);
     });
   }, [visible, level, query]);
+
+  // Why the list is empty: nothing yet, or nothing that the filter or the level lets through.
+  const emptyText =
+    visible.length === 0
+      ? "Nothing logged yet."
+      : query.trim()
+        ? `No line matches “${query.trim()}”${level === "debug" ? "" : " at this level"}.`
+        : level === "problems"
+          ? "No warnings or errors."
+          : "Only debug lines so far. Choose “Everything, with debug” to see them.";
 
   // Follows the newest line. The count alone can't tell: once the list is
   // full, a new line pushes the oldest out and the count stays the same.
@@ -112,7 +123,7 @@ export function LogsPage() {
         }
       />
       <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-line bg-well px-4 py-3 font-mono text-[12px] leading-[1.7]">
-        {shown.length === 0 && <div className="text-faint">Nothing logged yet.</div>}
+        {shown.length === 0 && <div className="text-faint">{emptyText}</div>}
         {shown.map((l, i) => (
           <Row key={l.n ?? `i${i}`} line={l} />
         ))}

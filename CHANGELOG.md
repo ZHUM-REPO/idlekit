@@ -2,7 +2,40 @@
 
 The section for the version being released becomes the text of its release page.
 
-## 2.8
+## 2.9
+
+Fixes for what a full test of 2.8 on a real Steam account found. Every page was opened and used, on Windows, with the Steam client signed in; nothing was bought, listed or traded. One fault left the CS2 Market without results; the rest are smaller.
+
+First, what held: **2.8's saved sign-in.** 39 minutes after signing in (2.7's was refused by 38), a direct connection still signed in with it in under two seconds, and the web session test passed. The update from 2.7 to 2.8 also found, installed and started itself on Windows.
+
+- **The CS2 Market's search, its item pages and the wallet always failed with "too many requests" (HTTP 429).** Steam refused every one of IdleKit's requests to two of the market's addresses (the market's queries, and the wallet), the very first of the session too, while other market pages answered IdleKit at once, the same search answered in Chrome on the same PC, and the Steam client's market worked on the same account. So it wasn't how often IdleKit asked, but how its requests looked. Three changes:
+  - Requests to Steam's community site now carry what Chrome sends with each kind of request: a page with the headers of a page being opened, the market's data and queries with those of a page's own script asking (`Sec-Fetch-*`, a Referer, `Accept-Language`, Chrome's brand headers). The Chrome version they give is the one the PC's WebView2 has, so it doesn't fall behind; 2.8 sent a Chrome 140 user agent and none of the rest.
+  - The first time in a run that Steam refuses one of the market's queries with a 429, it is asked once more without the account's sign-in, as a visitor's browser asks. If that is answered, the answer is used and that query goes without the sign-in from then on: what these queries ask about (items, listings, prices, the order book) is the same for everyone, and prices are still asked for in the wallet's currency. Buying, orders, selling and the wallet always go with the sign-in.
+  - When Steam refuses a request, the log now says how: the HTTP version, the headers that tell who answered and why (with only the names of the rest, and of cookies), and the start of the answer's text.
+
+  Whether this is enough isn't known yet: the cause couldn't be pinned down from outside that PC, and these changes have only met a stand-in so far. If Steam still refuses, `log.txt` holds what the next step needs.
+- **Reading the wallet waited 52 seconds before giving up** (pauses of 4, 12 and 36 seconds on a 429). It now says at once that Steam turned it away.
+- **The Library never read the games list again by itself.** Unless Refresh was pressed, the list saved on an earlier day was shown for good: Deadlock showed 33.3 h until Refresh, then 34.6 h, and a game bought since wouldn't have shown up. The saved list is still shown at once, and it is now read again from Steam behind it the first time in a run and every 6 hours.
+- **"Web session: Signed in" could be green for a sign-in Steam had refused.** That Steam refused it was only kept until IdleKit closed. It is now kept on disk (as a fingerprint, never the sign-in), so after a restart the Accounts page still says "Steam refused the saved sign-in".
+- **A direct connection Steam turned away once was reported as failed** ("Steam answered ServiceUnavailable", after 25 seconds), while IdleKit's own next try connected seven seconds later. When Steam answers with trouble of its own, it is now tried once more after 5 seconds before anything is reported.
+- **Opening achievements took 8 seconds for a game with stats but no achievements** (Lethal Company; Deadlock took 1.6). The helper waited out its whole wait for the stats, because such a game gives neither sign it waited for. It now asks Steam for the stats itself, which brings an answer, and writes to the log how long the stats took and by which sign. How long it takes now is to be seen on the PC.
+- **Card Farming said "No badge data yet" after a badge check that found nothing,** and after a run, "Every game you own has dropped all of its cards" also for games that have no cards. Both now say "No card drops left". **Start farming** with nothing to farm says so ("Nothing to farm — no game has card drops left") instead of "Finished — 0 card(s) dropped". The badge check's result is in the log ("badge pages read: 2 games with 5 card drops left").
+- In the window:
+  - **"Add to unlock queue"** isn't offered for a game the Achievement Manager found to have no achievements, on the Achievements page and in the Library card's menu. Every item in that menu has an icon now; only Achievements had one.
+  - **Settings:** the unlock hours' boxes are wide enough for a 12-hour clock ("06:00 PM" was cut off). The market price limits are typed as money in the wallet's currency ("0.05 SAR"), not in "cents". "Start in the tray" shows off, and says why, while starting at sign-in is off.
+  - **Logs:** a filter that matches nothing says so, not "Nothing logged yet.", and the filter also finds a line by its time ("11:22") or level ("warn").
+  - **Market:** "Select duplicates, keep one" and "Select all" are off when there is nothing to select, and an empty inventory says it is empty rather than "No marketable items match this filter".
+  - **Idling:** "Start auto-idle list" is off while every game on the list is idling.
+  - **Signing in again** to an account IdleKit has fills in its sign-in name.
+  - **The close question's "Do the same next time"** starts unticked: one answer is no longer a standing choice unless asked to be.
+  - **The window's frame** (the bar, the sidebar, page titles) can't be selected like text, and a drag that starts on a dialog's backdrop no longer closes the dialog.
+- In `log.txt`:
+  - Repeat counts in plain units: "(and 4 more times in the last 75 s)", "(and 1 more time in the last 3 h 56 min)", where it said "1 more time(s) in the last 14173 s".
+  - The online status by name ("set online status to Online"), and "idling goes on" only when something idles.
+  - Each step of a password sign-in (reaching Steam, which Steam Guard step it asks for, the code handed over, Steam's answer) and of a QR sign-in, without names, codes or e-mail addresses.
+  - Unlock rates aren't asked for a game without achievements (Steam answered 403 each time).
+  - The window's Restore button is logged as restore, not as maximize.
+
 
 A release for one fault. With 2.7, IdleKit met a real Steam account for the first time (on Windows, with a new Steam install), and 38 minutes after signing in Steam no longer took the saved sign-in. Three smaller things from the same run are in here too.
 

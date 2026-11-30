@@ -3,8 +3,9 @@ import { useEffect, useState, type ReactNode } from "react";
 import { updateProgressText } from "../components/Desktop";
 import { Button, Field, NumberInput, PageHeader, Section, Select, Switch, TextInput, cx, inputClass } from "../components/ui";
 import { openExternal } from "../lib/api";
-import { clockTime } from "../lib/format";
-import { hexColor, isLightTheme, useApp } from "../lib/store";
+import { clockTime, currencyCode } from "../lib/format";
+import { useMarketStore } from "../lib/market";
+import { hexColor, isLightTheme, useActiveAccount, useApp } from "../lib/store";
 import type { FarmingSettings, MarketSettings, Settings, UnlockerSettings } from "../lib/types";
 
 type Theme = { id: Settings["theme"]; label: string; bg: string; panel: string; ink: string };
@@ -114,6 +115,10 @@ export function SettingsPage() {
   const desktop = useApp((st) => st.desktop);
   const setAutostart = useApp((st) => st.setAutostart);
   const canUpdate = useApp((st) => !!st.update?.configured);
+  const account = useActiveAccount();
+  // Amounts in the wallet's own currency once Steam has said which it is.
+  const wallet = useMarketStore((m) => (account ? m.byAccount[account.steamId] : undefined));
+  const money = wallet?.walletKnown ? currencyCode(wallet.wallet.currency) : "in your wallet's currency";
   if (!s) return null;
 
   const hasTray = !!desktop?.tray;
@@ -221,10 +226,19 @@ export function SettingsPage() {
           <Field inline label={startLabel} hint="Combine this with the options under “When IdleKit opens” to have everything start by itself.">
             <Switch label={startLabel} checked={!!desktop?.autostart} onChange={(v) => void setAutostart(v)} />
           </Field>
-          <Field inline label="Start in the tray" hint="When IdleKit starts at sign-in, don't open its window.">
+          <Field
+            inline
+            label="Start in the tray"
+            hint={
+              desktop?.autostart
+                ? "When IdleKit starts at sign-in, don't open its window."
+                : "For when IdleKit starts at sign-in: turn that on first."
+            }
+          >
+            {/* Off while it can't apply, whatever is kept for when it can. */}
             <Switch
               label="Start in the tray"
-              checked={s.startInTray}
+              checked={s.startInTray && !!desktop?.autostart && hasTray}
               disabled={!desktop?.autostart || !hasTray}
               onChange={(v) => void save({ startInTray: v })}
             />
@@ -336,7 +350,7 @@ export function SettingsPage() {
                 value={s.unlocker.scheduleStart}
                 disabled={!s.unlocker.scheduleEnabled}
                 onChange={(e) => unl({ scheduleStart: e.target.value })}
-                className={cx(inputClass, "num w-28 disabled:opacity-40")}
+                className={cx(inputClass, "num w-36 disabled:opacity-40")}
               />
               <span className="text-faint">to</span>
               <input
@@ -345,7 +359,7 @@ export function SettingsPage() {
                 value={s.unlocker.scheduleEnd}
                 disabled={!s.unlocker.scheduleEnabled}
                 onChange={(e) => unl({ scheduleEnd: e.target.value })}
-                className={cx(inputClass, "num w-28 disabled:opacity-40")}
+                className={cx(inputClass, "num w-36 disabled:opacity-40")}
               />
               <Switch label="Only unlock during set hours" checked={s.unlocker.scheduleEnabled} onChange={(v) => unl({ scheduleEnabled: v })} />
             </span>
@@ -380,14 +394,36 @@ export function SettingsPage() {
               ]}
             />
           </Field>
+          {/* Kept in hundredths (cents, halalas…), shown and typed as money. */}
           <Field inline label="Step" hint="How far under (or over) the reference price to go.">
-            <NumberInput value={s.market.undercutCents} min={0} max={1000} suffix="cents" onChange={(v) => mkt({ undercutCents: Math.max(0, v) })} />
+            <NumberInput
+              value={s.market.undercutCents / 100}
+              min={0}
+              max={10}
+              step={0.01}
+              suffix={money}
+              onChange={(v) => mkt({ undercutCents: Math.max(0, Math.round(v * 100)) })}
+            />
           </Field>
-          <Field inline label="Never list below" hint="Buyer price, in cents. 0 means no limit.">
-            <NumberInput value={s.market.minPriceCents} min={0} max={100000} suffix="cents" onChange={(v) => mkt({ minPriceCents: Math.max(0, v) })} />
+          <Field inline label="Never list below" hint="The price a buyer pays. 0 means no limit.">
+            <NumberInput
+              value={s.market.minPriceCents / 100}
+              min={0}
+              max={1000}
+              step={0.01}
+              suffix={money}
+              onChange={(v) => mkt({ minPriceCents: Math.max(0, Math.round(v * 100)) })}
+            />
           </Field>
-          <Field inline label="Never list above" hint="Buyer price, in cents. 0 means no limit.">
-            <NumberInput value={s.market.maxPriceCents} min={0} max={1000000} suffix="cents" onChange={(v) => mkt({ maxPriceCents: Math.max(0, v) })} />
+          <Field inline label="Never list above" hint="The price a buyer pays. 0 means no limit.">
+            <NumberInput
+              value={s.market.maxPriceCents / 100}
+              min={0}
+              max={10000}
+              step={0.01}
+              suffix={money}
+              onChange={(v) => mkt({ maxPriceCents: Math.max(0, Math.round(v * 100)) })}
+            />
           </Field>
           <Field
             inline

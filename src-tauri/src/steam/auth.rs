@@ -95,6 +95,15 @@ impl AuthConfirmationHandler for UiConfirmationHandler {
             .any(|m| m.class() == ConfirmationMethodClass::Confirmation);
         if let Some(method) = code {
             let device = method.confirmation_type() == "device code";
+            // Which kind of code, never where it went (an e-mail address) nor the code.
+            logbus::info(
+                "auth",
+                format!(
+                    "Steam asks for a Steam Guard code {}{}",
+                    if device { "from the mobile app" } else { "sent by e-mail" },
+                    if can_confirm { ", or an approval in the Steam Mobile app" } else { "" }
+                ),
+            );
             emit(AuthEvent {
                 code_type: Some(if device { "device" } else { "email" }.into()),
                 hint: Some(method.confirmation_details().to_string()).filter(|s| !s.is_empty()),
@@ -103,6 +112,7 @@ impl AuthConfirmationHandler for UiConfirmationHandler {
             });
             self.inner.handle_confirmation(allowed).await
         } else if can_confirm {
+            logbus::info("auth", "Steam asks for the sign-in to be approved in the Steam Mobile app");
             emit(AuthEvent { can_confirm: true, ..ev(&self.session_id, "confirm") });
             Some(ConfirmationAction::None)
         } else {
@@ -151,6 +161,7 @@ impl AuthSessions {
         let mut w = tx.lock().await;
         w.write_all(format!("{}\n", code.trim()).as_bytes()).await?;
         w.flush().await?;
+        logbus::info("auth", "A Steam Guard code was handed to Steam");
         emit(ev(session_id, "working"));
         Ok(())
     }
@@ -215,6 +226,8 @@ impl AuthSessions {
                 session_id: session_id.clone(),
                 inner: UserProvidedAuthConfirmationHandler::new(code_rx, tokio::io::sink()),
             };
+            let started = std::time::Instant::now();
+            logbus::info("auth", "Password sign-in: reaching a Steam server");
             let attempt = async {
                 // Reaching Steam gets its own time limit: the 10 minutes below
                 // are for finding a Steam Guard code, not for a connection that hangs.
@@ -226,6 +239,7 @@ impl AuthSessions {
                     .await
                     .map_err(|_| anyhow::anyhow!("Could not reach Steam: no answer within {} seconds", cm::OPEN_TIMEOUT.as_secs()))?
                     .map_err(|e| anyhow::anyhow!("Could not reach Steam: {e}"))?;
+                logbus::debug("auth", format!("Password sign-in: reached a Steam server in {} ms; sending the name and password", started.elapsed().as_millis()));
                 unauth
                     .login(&username, &password, SecretGuardStore, handler)
                     .await
@@ -234,20 +248,25 @@ impl AuthSessions {
             // Give the user up to 10 minutes to find their code.
             let result = tokio::time::timeout(Duration::from_secs(600), attempt).await;
             me.map.locked().remove(&session_id);
+            let ms = started.elapsed().as_millis();
             if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                logbus::info("auth", format!("Password sign-in: cancelled after {ms} ms"));
                 return;
             }
             let conn = match result {
                 Ok(Ok(c)) => c,
                 Ok(Err(e)) => {
+                    logbus::warn("auth", format!("Password sign-in: failed after {ms} ms: {e}"));
                     emit(AuthEvent { message: Some(e.to_string()), ..ev(&session_id, "error") });
                     return;
                 }
                 Err(_) => {
+                    logbus::warn("auth", format!("Password sign-in: no answer within 10 minutes ({ms} ms)"));
                     emit(AuthEvent { message: Some("Sign-in timed out.".into()), ..ev(&session_id, "error") });
                     return;
                 }
             };
+            logbus::info("auth", format!("Password sign-in: Steam accepted it in {ms} ms ({})", logbus::label(&u64::from(conn.steam_id()).to_string())));
             let steam_id = u64::from(conn.steam_id()).to_string();
             // steam-vent logs on with the refresh token, so this is the refresh token.
             let refresh_token = conn.access_token().unwrap_or_default().to_string();
@@ -277,6 +296,7 @@ async fn qr_flow(
 ) -> Result<Option<SignedIn>> {
     use std::sync::atomic::Ordering;
     let start = webapi::begin_qr(http).await?;
+    logbus::info("auth", "QR sign-in: waiting for the code to be scanned in the Steam Mobile app");
     let mut client_id = start.client_id;
     let request_id = start.request_id;
     let interval = Duration::from_secs_f32(start.interval.clamp(1.0, 10.0));
@@ -289,6 +309,7 @@ async fn qr_flow(
             return Ok(None);
         }
         if tokio::time::Instant::now() > deadline {
+            logbus::info("auth", "QR sign-in: no approval within 10 minutes");
             emit(ev(session_id, "expired"));
             return Ok(None);
         }
@@ -298,6 +319,7 @@ async fn qr_flow(
                 if let Some(api) = e.downcast_ref::<webapi::SteamApiError>() {
                     // Expired / FileNotFound: the QR session is gone.
                     if matches!(api.eresult, 9 | 27 | 29) {
+                        logbus::info("auth", format!("QR sign-in: Steam says the code expired ({})", api.eresult));
                         emit(ev(session_id, "expired"));
                         return Ok(None);
                     }
@@ -314,10 +336,12 @@ async fn qr_flow(
         }
         if poll.had_remote_interaction && !scanned {
             scanned = true;
+            logbus::info("auth", "QR sign-in: the code was scanned; waiting for the approval");
             emit(ev(session_id, "scanned"));
         }
         if let Some(refresh_token) = poll.refresh_token {
             let claims = jwt::decode(&refresh_token).unwrap_or_default();
+            logbus::info("auth", format!("QR sign-in: approved ({})", logbus::label(&claims.sub)));
             if let (Some(guard), Some(name)) = (&poll.new_guard_data, &poll.account_name) {
                 let _ = secrets::set(&secrets::guard_key(name), guard);
             }
